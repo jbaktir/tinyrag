@@ -1,0 +1,51 @@
+{
+  "chunks": 242,
+  "llm": {
+    "by_pass": {
+      "llm": 247,
+      "pattern": 76
+    },
+    "by_type": {
+      "AMENDMENT": 10,
+      "CONDITION": 39,
+      "DEFINITION": 9,
+      "EXAMPLE": 8,
+      "EXCEPTION": 26,
+      "LIMITATION": 19,
+      "REFERENCE": 201,
+      "REQUIREMENT": 8,
+      "SUPERSEDES": 3
+    },
+    "chunks_with_any_edge": 225,
+    "edges": 323,
+    "exception_chunks_linked_to_own_rule": 19,
+    "exception_chunks_with_any_edge": 39,
+    "rule_chunks_with_any_edge": 36,
+    "total_questions": 40
+  },
+  "llm_build_stats": {
+    "cache_hits": 0,
+    "calls": 241,
+    "dropped": 51,
+    "errors": 3
+  },
+  "pattern": {
+    "by_pass": {
+      "pattern": 76
+    },
+    "by_type": {
+      "AMENDMENT": 4,
+      "CONDITION": 37,
+      "DEFINITION": 4,
+      "EXCEPTION": 16,
+      "LIMITATION": 1,
+      "REFERENCE": 14
+    },
+    "chunks_with_any_edge": 117,
+    "edges": 76,
+    "exception_chunks_linked_to_own_rule": 3,
+    "exception_chunks_with_any_edge": 34,
+    "rule_chunks_with_any_edge": 26,
+    "total_questions": 40
+  }
+}

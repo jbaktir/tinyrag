@@ -326,3 +326,23 @@ Other limits and facts a reader must know:
 | rule_or_definition | 67 | 0.985 | 0.985 | 0.955 | 0.855 | 0.847 |
 | table_or_number | 67 | 0.925 | 0.925 | 0.895 | 0.829 | 0.814 |
 | two_document_multi_hop | 12 | 0.167 | 0.167 | 0.083 | 0.049 | 0.049 |
+
+<!-- chunk-graph-exception:start -->
+
+## Chunk-graph rerun on the exception split (v0.1.0)
+
+Graph builds over the 242-chunk exception store. Edge coverage of the 40 exception chunks: pattern pass only 34/40 (linked directly to own rule 3/40), pattern+LLM 39/40 (linked directly to own rule 19/40). Last offline-extractor run had 0/40.
+
+The LLM graph earns its name on the exception split (17/40 vs 0/40 keyword, 6/40 pattern-only), but expansion on regresses the original 300 because pulled chunks outrank lexical hits; --no-expand restores the 300 scores. See `exception_graph/RESULTS.md` for causes and the first fix.
+
+| Mode | Exception R@5 | Both rule+exception R@5 | Doc hit@1 | 300 R@5 | 300 MRR |
+|---|---|---|---|---|---|
+| Keyword (Go BM25, --no-graph) | 0.000 (0/40) | 0.000 | 1.000 | 0.910 | 0.793 |
+| Pattern graph (expand on) | 0.150 (6/40) | 0.150 | 0.575 | 0.877 | 0.446 |
+| Pattern graph (--no-expand) | 0.000 (0/40) | 0.000 | 1.000 | 0.910 | 0.792 |
+| LLM graph (expand on) | 0.425 (17/40) | 0.425 | 0.550 | 0.847 | 0.295 |
+| LLM graph (--no-expand) | 0.000 (0/40) | 0.000 | 1.000 | 0.913 | 0.786 |
+
+Full tables, edge counts per type, cause counts and all 40 rows: `exception_graph/RESULTS.md`.
+
+<!-- chunk-graph-exception:end -->

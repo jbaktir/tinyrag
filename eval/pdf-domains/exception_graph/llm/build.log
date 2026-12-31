@@ -1,0 +1,5 @@
+chunks=242 edges=323 covered=225/242 jsonl_bytes=159622 bin_bytes=14237 report=eval/pdf-domains/exception_graph/llm/GRAPH.md
+by_type=AMENDMENT:10 CONDITION:39 DEFINITION:9 EXAMPLE:8 EXCEPTION:26 LIMITATION:19 REFERENCE:201 REQUIREMENT:8 SUPERSEDES:3
+llm calls=241 cache_hits=0 errors=3 dropped=51
+elapsed_s=748.76
+EXIT=0
