@@ -182,13 +182,6 @@ func IngestCorpus(corpusDir, storePath string, opts Options) (Report, error) {
 	if opts.MaxExtractTokens == 0 {
 		opts.MaxExtractTokens = 260
 	}
-	store, err := graph.LoadStore(storePath)
-	if err != nil {
-		return Report{}, err
-	}
-	if len(store.Documents) == 0 {
-		store.Seed = opts.Seed
-	}
 	files, err := ListCorpusFiles(corpusDir)
 	if err != nil {
 		return Report{}, err
@@ -202,39 +195,109 @@ func IngestCorpus(corpusDir, storePath string, opts Options) (Report, error) {
 		Added: []string{}, Updated: []string{}, Skipped: []string{}, Removed: []string{},
 		FallbackReasons: []string{},
 	}
-	seen := map[string]bool{}
+	// Read each corpus file once to hash it; changed files are read again when
+	// they are extracted, so no corpus text is held across documents.
+	type corpusDoc struct {
+		path  string
+		docID string
+		sha   string
+	}
+	corpusDocs := []corpusDoc{}
+	corpusByID := map[string]corpusDoc{}
 	for _, path := range files {
 		docID := DocIDFor(path)
-		if seen[docID] {
+		if _, exists := corpusByID[docID]; exists {
 			return Report{}, fmt.Errorf("two corpus files map to the same doc id: %s", docID)
 		}
-		seen[docID] = true
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return Report{}, err
 		}
-		text := string(raw)
-		digest := textutil.SHA256Text(text)
-		existing := store.DocumentSHA(docID)
-		if existing != "" && existing == digest {
-			report.Skipped = append(report.Skipped, docID)
-			continue
+		item := corpusDoc{path: path, docID: docID, sha: textutil.SHA256Text(string(raw))}
+		corpusDocs = append(corpusDocs, item)
+		corpusByID[docID] = item
+	}
+	info, err := graph.ScanStore(storePath)
+	if err != nil {
+		return Report{}, err
+	}
+	const (
+		classAdded   = "added"
+		classUpdated = "updated"
+		classSkipped = "skipped"
+		classRemoved = "removed"
+	)
+	classification := map[string]string{}
+	changed := false
+	for _, item := range corpusDocs {
+		oldSHA, oldPresent := info.DocSHAs[item.docID]
+		switch {
+		case oldSHA != "" && oldSHA == item.sha:
+			classification[item.docID] = classSkipped
+			report.Skipped = append(report.Skipped, item.docID)
+		case oldPresent:
+			classification[item.docID] = classUpdated
+			report.Updated = append(report.Updated, item.docID)
+			changed = true
+		default:
+			classification[item.docID] = classAdded
+			report.Added = append(report.Added, item.docID)
+			changed = true
 		}
+	}
+	oldIDs := make([]string, 0, len(info.DocSHAs))
+	for docID := range info.DocSHAs {
+		oldIDs = append(oldIDs, docID)
+	}
+	sort.Strings(oldIDs)
+	for _, docID := range oldIDs {
+		if _, inCorpus := corpusByID[docID]; !inCorpus {
+			classification[docID] = classRemoved
+			report.Removed = append(report.Removed, docID)
+			changed = true
+		}
+	}
+	idSet := map[string]bool{}
+	for docID := range info.DocSHAs {
+		idSet[docID] = true
+	}
+	for docID := range corpusByID {
+		idSet[docID] = true
+	}
+	ids := make([]string, 0, len(idSet))
+	for docID := range idSet {
+		ids = append(ids, docID)
+	}
+	sort.Strings(ids)
+	version := info.Version
+	if !info.Exists {
+		version = graph.StoreVersion
+	}
+	seed := info.Seed
+	if len(info.DocSHAs) == 0 {
+		seed = opts.Seed
+	}
+	stats, err := graph.StreamIngest(storePath, version, seed, ids, !changed, func(docID string) (graph.IngestDecision, error) {
+		switch classification[docID] {
+		case classSkipped:
+			return graph.IngestDecision{Mode: graph.KeepOld}, nil
+		case classRemoved:
+			return graph.IngestDecision{Mode: graph.RemoveDoc}, nil
+		}
+		item := corpusByID[docID]
+		raw, err := os.ReadFile(item.path)
+		if err != nil {
+			return graph.IngestDecision{}, err
+		}
+		text := string(raw)
 		chunks, err := chunk.ChunkDocument(docID, text, opts.MaxChars, opts.OverlapChars)
 		if err != nil {
-			return Report{}, err
+			return graph.IngestDecision{}, err
 		}
 		entities, relations, fallbacks, tokens := extractRecords(chunks, opts)
-		wasPresent := existing != "" || store.Documents[docID] != nil
-		relPath, err := filepath.Rel(corpusDir, path)
+		relPath, err := filepath.Rel(corpusDir, item.path)
 		if err != nil {
-			relPath = filepath.Base(path)
-		}
-		store.PutDocument(docID, digest, chunks, entities, relations, extractorName, relPath)
-		if wasPresent {
-			report.Updated = append(report.Updated, docID)
-		} else {
-			report.Added = append(report.Added, docID)
+			relPath = filepath.Base(item.path)
 		}
 		report.ChunksAdded += len(chunks)
 		report.Fallbacks += len(fallbacks)
@@ -245,31 +308,16 @@ func IngestCorpus(corpusDir, storePath string, opts Options) (Report, error) {
 		if tokens.Estimated {
 			report.Tokens.Estimated = true
 		}
-	}
-	docIDs := make([]string, 0, len(store.Documents))
-	for docID := range store.Documents {
-		docIDs = append(docIDs, docID)
-	}
-	sort.Strings(docIDs)
-	changed := false
-	for _, docID := range docIDs {
-		if !seen[docID] {
-			if store.DropDocument(docID) {
-				changed = true
-			}
-			report.Removed = append(report.Removed, docID)
-		}
-	}
-	if len(report.Added) > 0 || len(report.Updated) > 0 {
-		changed = true
-	}
-	if changed {
-		store.Recompute()
-	}
-	if err := store.Save(storePath); err != nil {
+		return graph.IngestDecision{
+			Mode:     graph.ReplaceDoc,
+			Document: &graph.Document{ID: docID, Path: relPath, SHA256: item.sha, Extractor: extractorName, Chunks: chunks},
+			Entities: entities, Relations: relations,
+		}, nil
+	})
+	if err != nil {
 		return Report{}, err
 	}
 	report.LatencyMs = float64(time.Since(started).Microseconds()) / 1000.0
-	report.Stats = store.Stats()
+	report.Stats = stats
 	return report, nil
 }

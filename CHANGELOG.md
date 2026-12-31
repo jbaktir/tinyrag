@@ -6,46 +6,71 @@ All notable changes to tinyrag. Format follows Keep a Changelog. Fixed headings:
 
 ### Added
 
-- `tinyrag qa --docs DIR --question "..."` (package `internal/folderqa`): one command indexes a folder of text files in a temp folder, answers one question, and prints one JSON answer object. Documented in README with a checked-in example.
-- `examples/docs/` (two-file fixture) and `examples/qa_folder.sh` (runnable README example, run by the gate and by `internal/folderqa` tests).
-- Optional plain JSON config file (`tinyrag.json`, `--config`, `TINYRAG_CONFIG`, checked-in `tinyrag.example.json`) with a defaults table in README; a bad optional value falls back to its default with one warning.
-- `retrieve.Scorer` interface and `BM25Scorer` default (the embedding seam), with a runnable example test in `go/examples/scorer_example_test.go`.
-- Config example test in `go/examples/config_example_test.go`.
-- Stub OpenAI server tests for the LLM answer path (citation check, fallback, abstain).
-- `docs/LIMITS.md` with the honest limits and trust notes.
-- `CHANGELOG.md`.
-
 ### Changed
-
-- `tinyrag build` and `tinyrag index` stream the store (`internal/graph/stream.go`): build peak RSS on the 10k-chunk corpus dropped from 223.0 MiB to 72.6 MiB, with a byte-identical index. Runtime mmap path is unchanged.
-- Split multi-concept files: `internal/index/{bm25,paths}.go`, `internal/graph/{paths,stream}.go`, `internal/answer/llm_answer.go`, `internal/retrieve/{seeds,paths,scorer}.go`; tests split to mirror file names.
-- `README.md` rewritten to the ten simplicity rules; `ARCHITECTURE.md` folded into README and `docs/LIMITS.md`.
-- `scripts/gate.sh` is the one gate command: build, unit tests, fixture examples, folder example, and the RIE memory gate when installed. CI calls the same script.
-- Version bumped to 0.3.0.
 
 ### Fixed
 
-- `tinyrag qa` copies its answer result out of the mapped index before closing the view, so returned evidence strings never point at unmapped memory.
+### Removed
 
 ## [0.2.0] - 2026-12-31
+
+First tagged release (`v0.2.0`): the Go runtime for AWS Lambda, Cloud Run and local HTTP, plus the Python v0.1 reference, streaming ingest and index build, the folder question command, and the retrieval eval command.
+
+**Trust notes for this release.** The evaluation corpus (`corpus/`, `eval/gold.jsonl`) is **synthetic**: 5 short documents and 18 questions written for this repo. The graph-vs-no-graph gap is a mechanism check, not a general quality claim. **No real AWS Lambda deploy has run.** The handler is tested under the standalone RIE on this x86_64 box; the arm64 `bootstrap` was cross-compiled only. No Cloud Run deploy has run either. See `docs/LIMITS.md`.
+
+Real numbers measured on this Linux box (x86_64, Ryzen 9 3900X, 62 GiB RAM, Go 1.27.5, Docker 29.7, standalone RIE v1.38, 2026-12-31). Reproduce with `scripts/bench.sh`, `scripts/local_rie.sh`, and `scripts/gate.sh`.
+
+| Measurement | Result |
+|---|---|
+| arm64 Lambda `bootstrap` | 7,012,512 B (6.69 MiB) |
+| Lambda zip `dist/function.zip` | 2,885,160 B (2.75 MiB) |
+| CLI binary (amd64) / server binary (amd64) | 7,520,416 B / 7,594,144 B |
+| Cloud Run image (distroless) | 17.1 MB |
+| Peak RSS, ask, 1,000 docs / 2,000 chunks | 8.4 MiB (8,564 kB) |
+| Peak RSS, ask, 10,000 chunks / 5,000 docs | 11.8 MiB (12,044 kB) |
+| Peak RSS, Lambda handler under RIE, 256 MB setting | 11.6 MiB (11,868 kB), read from `/proc`; 256 MB gate PASS |
+| Fixture ask latency, in-process (1,000 runs) | graph p50 0.5 ms, p95 3.6 ms, mean 0.85 ms; no-graph p50 0.1 ms |
+| HTTP server warm, 360 requests | p50 0.95 ms, p95 4.18 ms, mean 1.47 ms |
+| HTTP server cold start (spawn to health 200, 20 runs) | median 8.32 ms, min 4.78 ms, max 21.54 ms |
+| Lambda handler via RIE, 18 questions | first invoke 43.1 ms; warm p50 7.96 ms, p95 15.71 ms, mean 10.68 ms |
+| Eval on the synthetic fixture (exact evidence) | graph 1.00 (18/18) vs no-graph 0.67 (12/18); multi-hop 6/6 vs 0/6 |
+| Build memory, 10,000-chunk corpus | 193.0 MiB before streaming -> **65.5 MiB (67,040 kB) after** |
+| Ingest memory, 10,000-chunk corpus | 193.0 MiB before streaming -> **45.8 MiB (46,908 kB) after** |
+| Retrieval eval example (`examples/eval-retrieval.jsonl`) | recall@1 1.00, recall@3 1.00, recall@5 1.00, MRR 1.00 (3 checked-in questions) |
 
 ### Added
 
 - Go runtime in `go/` (standard library only, zero third-party modules): ingest, offline extraction, JSON graph store, seeded Louvain communities, summaries, binary index build, BM25 plus graph retrieval, cited answers with abstain, eval, export, and benchmarks.
-- Binary index `TINYRAG2` mapped read-only with `syscall.Mmap` on unix; runtime packages never import `encoding/json`, enforced by a test.
+- Binary index `TINYRAG2` mapped read-only with `syscall.Mmap` on unix; runtime packages (`index`, `retrieve`, `answer`) never import `encoding/json`, enforced by a test.
 - Lambda handler and plain HTTP server in one `bootstrap` binary (`-serve`, `$PORT`, `AWS_LAMBDA_RUNTIME_API`); API Gateway v2/v1 and direct events.
 - `Dockerfile` for Cloud Run (distroless static, 17.1 MB local image) and arm64 Lambda zip build in `scripts/build.sh`.
 - Standalone RIE runner (`scripts/local_rie.sh`) that checks the 256 MB memory gate from `/proc`.
-- `README.md` with measured size, memory, latency, and eval tables, deploy one-liners, and RIE instructions; `ARCHITECTURE.md`.
+- `tinyrag qa --docs DIR --question "..."` (package `internal/folderqa`): one command indexes a folder of text files in a temp folder and prints one JSON answer. Checked-in example in `examples/docs/` and `examples/qa_folder.sh`.
+- `tinyrag eval --docs DIR | --store STORE --gold GOLD.jsonl [--no-graph] [--json]`: retrieval eval that prints recall@1, recall@3, recall@5 and MRR as JSON (stdout) and a small table (stderr). Gold lines take `question` plus `gold_chunks` or `answer_span`; checked-in example `examples/eval-retrieval.jsonl` and `examples/eval_retrieval.sh`.
+- Optional plain JSON config file (`tinyrag.json`, `--config`, `TINYRAG_CONFIG`, checked-in `tinyrag.example.json`) with a defaults table in README; a bad optional value falls back to its default with one warning.
+- `retrieve.Scorer` interface and `BM25Scorer` default (the embedding seam), with a runnable example test in `go/examples/scorer_example_test.go`; config example test in `go/examples/config_example_test.go`.
+- `docs/LIMITS.md` with the honest limits and trust notes, and this `CHANGELOG.md`.
+- Python standard-library reference in `graphrag/`: ingest, extract, graph, Louvain communities, summaries, retrieval, extractive answers, eval, and tests; synthetic fixture corpus (5 documents) and 18-question gold set with graph vs no-graph eval.
 
 ### Changed
 
-- Ingest re-folds the graph once per run instead of once per document.
-- Python v0.1 stays in `graphrag/` as the readable reference.
+- `tinyrag build` and `tinyrag index` stream the store (`internal/graph/stream.go`): build peak RSS on the 10k-chunk corpus dropped from 223.0 MiB to 65.5 MiB, with a byte-identical index. Runtime mmap path is unchanged.
+- `tinyrag ingest` streams the store (`internal/graph/stream_ingest.go`, `internal/graph/folder.go`): old documents, entities and relations are decoded one document at a time, spooled to temp sections, and folded incrementally; peak RSS on the same 10k-chunk corpus dropped from 193.0 MiB to 45.8 MiB. Output is byte-identical to the old ingest (`sha256` verified on the fixture and incremental add/update/remove runs).
+- Split multi-concept files: `internal/index/{bm25,paths}.go`, `internal/graph/{paths,folder,stream,stream_ingest}.go`, `internal/answer/llm_answer.go`, `internal/eval/retrieval.go`, `internal/retrieve/{seeds,paths,scorer}.go`; tests split to mirror file names.
+- `README.md` rewritten to the ten simplicity rules; `ARCHITECTURE.md` folded into README and `docs/LIMITS.md`.
+- `scripts/gate.sh` is the one gate command: build, unit tests, fixture examples, folder example, retrieval eval example, and the RIE memory gate when installed. CI calls the same script.
+
+### Fixed
+
+- `tinyrag qa` copies its answer result out of the mapped index before closing the view, so returned evidence strings never point at unmapped memory.
+- `tinyrag eval` retrieval mode treats an `answer_span` that matches no chunk as an unresolved miss instead of failing the whole run.
+
+### Removed
+
+- `ARCHITECTURE.md` (content moved to `README.md` and `docs/LIMITS.md`).
 
 ## [0.1.0] - 2026-12-31
 
 ### Added
 
 - Python standard-library graph RAG reference in `graphrag/`: ingest, extract, graph, Louvain communities, summaries, retrieval, extractive answers, eval, and tests.
-- Synthetic fixture corpus (5 documents) and 18-question gold set with graph vs no-graph eval.

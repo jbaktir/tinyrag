@@ -1,0 +1,3 @@
+{"id": "c1", "question": "Which system stores Cedar audit logs?", "gold_chunks": ["ledger#0000"]}
+{"id": "c2", "question": "Who maintains the Cedar billing service?", "gold_chunks": ["cedar#0000"]}
+{"id": "c3", "question": "What does Cedar use for audit logs?", "answer_span": "Cedar uses Ledger for audit logs."}

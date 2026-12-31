@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/jbaktir/tinyrag/internal/textutil"
 )
 
 // StoreVersion is the JSON store format version.
@@ -257,121 +255,14 @@ func (s *Store) RemoveDocument(docID string) bool {
 // Recompute folds doc_entities and doc_relations into nodes and edges.
 func (s *Store) Recompute() {
 	s.initMaps()
-	nodes := map[string]*Node{}
-	nameCounts := map[string]map[string]int{}
-	edges := map[string]*Edge{}
-
-	ensureNode := func(name, entityType string) *Node {
-		nodeID := textutil.Slugify(name)
-		if name == "" || nodeID == "node" {
-			return nil
-		}
-		node := nodes[nodeID]
-		if node == nil {
-			if entityType == "" {
-				entityType = "entity"
-			}
-			node = &Node{ID: nodeID, Name: name, Type: entityType, Aliases: []string{}, Chunks: []string{}}
-			nodes[nodeID] = node
-		} else if entityType != "" && entityType != "entity" && node.Type == "entity" {
-			node.Type = entityType
-		}
-		counts := nameCounts[nodeID]
-		if counts == nil {
-			counts = map[string]int{}
-			nameCounts[nodeID] = counts
-		}
-		counts[name]++
-		return node
+	folder := NewFolder()
+	for _, docID := range sortedKeysEntities(s.DocEntities) {
+		folder.AddEntities(s.DocEntities[docID])
 	}
-
-	docIDs := sortedKeysEntities(s.DocEntities)
-	for _, docID := range docIDs {
-		for _, record := range s.DocEntities[docID] {
-			name := strings.TrimSpace(record.Name)
-			if name == "" {
-				continue
-			}
-			node := ensureNode(name, record.Type)
-			if node == nil {
-				continue
-			}
-			for _, chunkID := range record.ChunkIDs {
-				if !containsString(node.Chunks, chunkID) {
-					node.Chunks = append(node.Chunks, chunkID)
-				}
-			}
-			mentions := len(record.ChunkIDs)
-			if mentions < 1 {
-				mentions = 1
-			}
-			node.Mentions += mentions
-		}
+	for _, docID := range sortedKeysRelations(s.DocRelations) {
+		folder.AddRelations(s.DocRelations[docID])
 	}
-
-	relDocIDs := sortedKeysRelations(s.DocRelations)
-	for _, docID := range relDocIDs {
-		for _, record := range s.DocRelations[docID] {
-			source := strings.TrimSpace(record.Source)
-			target := strings.TrimSpace(record.Target)
-			if source == "" || target == "" {
-				continue
-			}
-			sourceNode := ensureNode(source, "")
-			targetNode := ensureNode(target, "")
-			if sourceNode == nil || targetNode == nil {
-				continue
-			}
-			if sourceNode.ID == targetNode.ID {
-				continue
-			}
-			relType := record.Type
-			if relType == "" {
-				relType = "RELATED_TO"
-			}
-			key := fmt.Sprintf("%s|%s|%s", sourceNode.ID, relType, targetNode.ID)
-			edge := edges[key]
-			if edge == nil {
-				edge = &Edge{Key: key, Source: sourceNode.ID, Target: targetNode.ID, Type: relType, Chunks: []string{}, Evidence: []string{}}
-				edges[key] = edge
-			}
-			edge.Weight++
-			if record.ChunkID != "" && !containsString(edge.Chunks, record.ChunkID) {
-				edge.Chunks = append(edge.Chunks, record.ChunkID)
-			}
-			evidence := strings.TrimSpace(record.Evidence)
-			if evidence != "" && !containsString(edge.Evidence, evidence) && len(edge.Evidence) < 5 {
-				edge.Evidence = append(edge.Evidence, evidence)
-			}
-		}
-	}
-
-	for nodeID, node := range nodes {
-		counts := nameCounts[nodeID]
-		if len(counts) > 0 {
-			canonical := ""
-			bestCount := -1
-			for name, count := range counts {
-				if count > bestCount || (count == bestCount && name < canonical) {
-					canonical = name
-					bestCount = count
-				}
-			}
-			node.Name = canonical
-			aliases := []string{}
-			for name := range counts {
-				if name != canonical {
-					aliases = append(aliases, name)
-				}
-			}
-			sort.Strings(aliases)
-			node.Aliases = aliases
-		}
-		sort.Strings(node.Chunks)
-	}
-
-	s.Nodes = nodes
-	s.Edges = edges
+	s.Nodes, s.Edges = folder.Finish()
 	s.invalidate()
 }
 

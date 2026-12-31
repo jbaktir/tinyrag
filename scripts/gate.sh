@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One gate command: build the Go binaries, run the unit tests, run the README
-# examples on checked-in fixtures (fixture corpus + examples/docs folder), and
+# examples on checked-in fixtures (fixture corpus, examples/docs folder and eval), and
 # run the standalone RIE memory gate when aws-lambda-rie is installed.
 # Usage: gate.sh [all|python-only|go-only]
 # CI calls: gate.sh (full gate) and gate.sh python-only (Python matrix).
@@ -89,6 +89,10 @@ PY
   echo
   echo "== README example: tinyrag qa on examples/docs =="
   bash examples/qa_folder.sh
+
+  echo
+  echo "== README example: tinyrag eval (retrieval) on examples/docs =="
+  bash examples/eval_retrieval.sh
 
   RIE_BIN=""
   for candidate in "$HOME/.local/bin/aws-lambda-rie" "$HOME/.local/bin/aws-lambda-rie-v1.20"; do

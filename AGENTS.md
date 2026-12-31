@@ -6,7 +6,7 @@
 - Runtime is Go in `go/` (standard library only, zero third-party modules). Python is the v0.1 reference.
 - Rust only if the 256 MB memory gate fails and numbers prove Rust wins.
 - One concept per file, named after it; tests mirror the file names.
-- Every extension point has a runnable example that a test runs (`go/examples/`, `examples/qa_folder.sh`).
+- Every extension point has a runnable example that a test runs (`go/examples/`, `examples/qa_folder.sh`, `examples/eval_retrieval.sh`).
 - Docs are `README.md`, `docs/LIMITS.md`, and this file.
 - Run `bash scripts/gate.sh` before every commit. Add changes under `## [Unreleased]` in `CHANGELOG.md`; never edit a released section.
 - Do not create or edit `eval/pdf-domains/`; another chat owns it.

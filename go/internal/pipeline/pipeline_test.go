@@ -1,8 +1,11 @@
 package pipeline
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jbaktir/tinyrag/internal/graph"
@@ -74,5 +77,64 @@ func TestIncrementalIngest(t *testing.T) {
 	}
 	if store.Nodes["gamma"] != nil {
 		t.Errorf("gamma from removed document should be gone")
+	}
+}
+
+// TestFreshFixtureMatchesV02Bytes pins the fixture ingest output to the bytes
+// produced before streaming, so the streaming rewrite stays byte-identical.
+func TestFreshFixtureMatchesV02Bytes(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "store.json")
+	corpus := filepath.Join("..", "..", "..", "corpus")
+	if _, err := IngestCorpus(corpus, storePath, Options{}); err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	got := hex.EncodeToString(sum[:])
+	const want = "043c92b28db75136d667c9d4c7790879922147d50fee3a80a88f43fb7dd13aeb"
+	if got != want {
+		t.Fatalf("fixture store sha256 = %s, want %s", got, want)
+	}
+	if strings.Contains(string(raw), `"communities": {`) == false {
+		t.Fatalf("store missing communities section")
+	}
+}
+
+func TestUnchangedRerunKeepsCommunities(t *testing.T) {
+	dir := t.TempDir()
+	corpus := filepath.Join("..", "..", "..", "corpus")
+	storePath := filepath.Join(dir, "store.json")
+	if _, err := IngestCorpus(corpus, storePath, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := graph.LoadStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Communities = graph.Communities{
+		Algorithm: "louvain", Seed: 42, Resolution: 1, Modularity: 0.25, Levels: 1,
+		Assignments: map[string]int{"orbit": 0}, Members: map[string][]string{"0": {"orbit"}},
+	}
+	store.Summaries = map[string]*graph.Summary{"0": {Community: 0, Text: "summary", Method: "offline", Nodes: []string{"orbit"}, Chunks: []string{"orbit#0000"}}}
+	if err := store.Save(storePath); err != nil {
+		t.Fatal(err)
+	}
+	report, err := IngestCorpus(corpus, storePath, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Skipped) != 5 || len(report.Added)+len(report.Updated)+len(report.Removed) != 0 {
+		t.Fatalf("report = %+v", report)
+	}
+	after, err := graph.LoadStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Communities.Algorithm != "louvain" || len(after.Summaries) != 1 {
+		t.Errorf("unchanged rerun lost meta: communities=%+v summaries=%v", after.Communities, after.Summaries)
 	}
 }

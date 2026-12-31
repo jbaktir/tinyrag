@@ -6,7 +6,7 @@
 bash scripts/gate.sh
 ```
 
-The gate builds the binaries, runs the Python and Go unit tests and benchmarks, runs the fixture corpus example and the folder example on checked-in fixtures, and runs the standalone RIE memory gate when `aws-lambda-rie` is installed. CI calls the same gate.
+The gate builds the binaries, runs the Python and Go unit tests and benchmarks, runs the fixture corpus example, the folder question example and the retrieval eval example on checked-in fixtures, and runs the standalone RIE memory gate when `aws-lambda-rie` is installed. CI calls the same gate.
 
 `tinyrag` turns a small corpus into a graph, answers questions from a prebuilt binary index, and scores itself against a no-graph baseline. The Go runtime in `go/` is the deployment target: standard library only, zero third-party modules, `CGO_ENABLED=0`. The first version (Python, standard library only) stays in `graphrag/` as the readable reference.
 
@@ -71,6 +71,67 @@ bash examples/qa_folder.sh
 
 Expected answer: `Ledger stores Cedar audit logs.` with citations `["ledger#0000"]`. `go test ./internal/folderqa` runs the same fixture through the Go API; `examples/qa_folder.sh` runs the CLI and checks the JSON.
 
+## Retrieval eval (recall@k and MRR)
+
+`tinyrag eval` has two modes. With `--index` and `eval/gold.jsonl` it runs the fixture exact-evidence comparison (below). With `--docs DIR` or `--store STORE.json` it scores chunk retrieval on a gold set; the cross-domain PDF harness calls this mode.
+
+```bash
+./dist/tinyrag eval --docs DIR --gold GOLD.jsonl
+./dist/tinyrag eval --store STORE.json --gold GOLD.jsonl
+```
+
+It indexes the folder (or store) in a temporary folder, ranks evidence chunks (graph + BM25 by default; add `--no-graph` for lexical only), and prints the JSON report on stdout plus a small table on stderr (`--json` hides the table; `--out FILE` also writes the JSON).
+
+**Gold-set JSONL format.** One JSON object per line. Blank lines and lines starting with `#` are skipped.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | no | question id; defaults to `q01`, `q02`, ... |
+| `question` | yes | question text |
+| `gold_chunks` | one of these | array of labelled relevant chunk ids, for example `["ledger#0000"]` |
+| `answer_span` | one of these | text that appears in the relevant chunks; chunks whose text contains the span (case-insensitive, whitespace normalized) become the gold chunks |
+
+If both `gold_chunks` and `answer_span` are present, `gold_chunks` wins. Chunk ids have the form `docid#0000` and appear in the `retrieved` arrays of the JSON rows. An `answer_span` that matches no chunk is counted in `unresolved` and scores as a miss.
+
+**Metrics.** `recall@1`, `recall@3`, `recall@5`: share of questions where at least one gold chunk is in the top k retrieved chunks. `MRR`: mean reciprocal rank of the first gold chunk. Retrieval uses an evidence budget of at least 5 chunks so recall@5 is measured. JSON fields: `n`, `graph`, `unresolved`, `recall_at_1`, `recall_at_3`, `recall_at_5`, `mrr`, and `rows` (each row has `id`, `question`, `gold_chunks`, `resolved`, `rank`, `reciprocal_rank`, `hit_at_1`, `hit_at_3`, `hit_at_5`, `retrieved`).
+
+Checked-in tiny example (`examples/eval-retrieval.jsonl` over `examples/docs`, run by the gate):
+
+```bash
+bash scripts/build.sh
+bash examples/eval_retrieval.sh
+```
+
+Example table (stderr) and JSON (stdout):
+
+```
+retrieval eval: n=3 source=docs:examples/docs graph=true unresolved=0
+metric    score
+recall@1  1.0000
+recall@3  1.0000
+recall@5  1.0000
+MRR       1.0000
+  ok   c1     rank=1 gold=ledger#0000
+  ok   c2     rank=1 gold=cedar#0000
+  ok   c3     rank=1 gold=cedar#0000
+```
+
+```json
+{
+  "gold": "examples/eval-retrieval.jsonl",
+  "source": "docs:examples/docs",
+  "n": 3,
+  "graph": true,
+  "unresolved": 0,
+  "recall_at_1": 1,
+  "recall_at_3": 1,
+  "recall_at_5": 1,
+  "mrr": 1
+}
+```
+
+The JSON also has the `rows` array (left out here for brevity). The example has three questions: two use `gold_chunks` and one uses `answer_span`. `go test ./internal/eval` runs the same fixture through the Go API.
+
 ## Config
 
 Config is an optional plain JSON file: `tinyrag.json` in the working folder, or `--config PATH`, or `TINYRAG_CONFIG`. `tinyrag.example.json` is a checked-in example. A missing file gives the defaults with no warning. A bad optional value falls back to its default with one warning on stderr; bad JSON falls back all fields with one warning; unknown keys are ignored.
@@ -96,6 +157,7 @@ Every extension point has a runnable example that a test runs:
 | Chunk scorer (embedding seam) | `retrieve.Scorer` in `Options.Scorer` | `cd go && go test ./examples -run Example_scorer -v` (`go/examples/scorer_example_test.go`) |
 | Config file | `internal/config` | `cd go && go test ./examples -run Example_config -v` (`go/examples/config_example_test.go`) |
 | Folder command for harnesses | `tinyrag qa` / `internal/folderqa` | `bash examples/qa_folder.sh` (run by the gate and by `internal/folderqa` tests) |
+| Retrieval eval for harnesses | `tinyrag eval --docs/--store` / `internal/eval/retrieval.go` | `bash examples/eval_retrieval.sh` (run by the gate; gold format in "Retrieval eval") |
 | Optional LLM answerer | `mode=llm` / `mode=auto` over `net/http` | `go test ./internal/answer -run TestLLMAnswer` (stub OpenAI server; no real model run) |
 
 The BM25 default is `retrieve.BM25Scorer`. To add embeddings, implement `Scorer` and pass it in `Options.Scorer`. The index format is one string blob plus fixed tables, so a vector table fits as a new section without changing the view API. Runtime packages `index`, `retrieve`, and `answer` never import `encoding/json`; a test enforces this.
@@ -109,34 +171,34 @@ Measured 2026-12-31 on the Linux box: AMD Ryzen 9 3900X (24 threads), 62 GiB RAM
 | Artifact | Build | Size |
 |---|---|---|
 | Lambda `bootstrap` (arm64) | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64`, `-trimpath -ldflags "-s -w"` | **7,012,512 B (6.69 MiB)** |
-| Lambda zip (`dist/function.zip`) | zip of arm64 `bootstrap` + fixture `data/graph.idx` | **2,885,159 B (2.75 MiB)** |
+| Lambda zip (`dist/function.zip`) | zip of arm64 `bootstrap` + fixture `data/graph.idx` | **2,885,160 B (2.75 MiB)** |
 | Local server binary (linux amd64) | same flags | 7,594,144 B (7.24 MiB) |
-| CLI binary (linux amd64) | same flags | 7,450,784 B (7.11 MiB) |
+| CLI binary (linux amd64) | same flags | 7,520,416 B (7.17 MiB) |
 | Cloud Run image | multi-stage build, distroless static nonroot | 17.1 MB |
 
-The zip is far below the 50 MB Lambda zip limit, so v0.3 uses zip deployment on `provided.al2023`, not a container image.
+The zip is far below the 50 MB Lambda zip limit, so v0.2.0 uses zip deployment on `provided.al2023`, not a container image.
 
 ### Peak memory (`/usr/bin/time -v`, Maximum resident set size)
 
 | Run | Corpus / index | Peak RSS | Limit | Result |
 |---|---|---|---|---|
-| `tinyrag ask` | fixture: 5 docs, 10 chunks, index 9 KB | 9.6 MiB (9,836 kB eval run) | — | — |
-| `tinyrag ask` | 1,000 docs, 2,000 chunks, index 1.16 MiB | **8.5 MiB (8,684 kB)** | < 64 MB | **PASS** |
-| `tinyrag ask` | 10,000 chunks (5,000 docs), index 5.59 MiB | **11.7 MiB (11,972 kB)** | < 128 MB | **PASS** |
-| Lambda handler under RIE | fixture, 18 questions, 256 MB function setting | **11.8 MiB (12,084 kB), read from /proc** | 256 MB hard gate | **PASS** |
+| `tinyrag ask` | fixture: 5 docs, 10 chunks, index 9 KB | 10.2 MiB (10,484 kB eval run) | — | — |
+| `tinyrag ask` | 1,000 docs, 2,000 chunks, index 1.16 MiB | **8.4 MiB (8,564 kB)** | < 64 MB | **PASS** |
+| `tinyrag ask` | 10,000 chunks (5,000 docs), index 5.59 MiB | **11.8 MiB (12,044 kB)** | < 128 MB | **PASS** |
+| Lambda handler under RIE | fixture, 18 questions, 256 MB function setting | **11.6 MiB (11,868 kB), read from /proc** | 256 MB hard gate | **PASS** |
 
-Build memory for the same 10,000-chunk corpus (5,000 docs, store 30.2 MB) fell from **223.0 MiB (228,332 kB) before** to **72.6 MiB (74,344 kB) after**. `build` now streams the store: communities read only nodes and edges, the community rewrite copies the other JSON fields as a stream, and the index build reads only chunks, nodes and edges (per-document entity/relation records are skipped without decoding). The index stays byte-identical. `tinyrag index` alone peaks at 65.4 MiB (66,956 kB). `ingest` is still JSON-based and peaked at 193.0 MiB (197,612 kB) on the same corpus; it is an offline step, not part of the serving gate. See [docs/LIMITS.md](docs/LIMITS.md).
+Streaming cut offline memory on the same 10,000-chunk corpus (5,000 docs, store 30.2 MB, bench runs): **`build` fell from 223.0 MiB (228,332 kB) to 65.5 MiB (67,040 kB)** and **`ingest` fell from 193.0 MiB (197,612 kB) to 45.8 MiB (46,908 kB)**. Both outputs stay byte-identical (the index sha256 and the fixture/10k store sha256 match the old binary; see [docs/LIMITS.md](docs/LIMITS.md)). `build` streams nodes/edges for communities, streams the community rewrite, and reads only chunks/nodes/edges for the index. `ingest` decodes old documents, entities and relations one document at a time, spools map sections to temp files, and folds nodes/edges incrementally. `tinyrag index` alone peaks at 65.4 MiB (66,956 kB). Offline steps are not part of the serving gate.
 
 ### Latency
 
 | Measurement | Result |
 |---|---|
-| Fixture in-process ask, graph (`tinyrag bench`, 1,000 iterations) | **p50 0.4 ms, p95 3.9 ms, mean 0.88 ms** |
-| Fixture in-process ask, no graph | p50 0.1 ms, p95 0.1 ms, mean 0.20 ms |
-| Fixture `eval`, mean per question | **graph 0.7 ms, no-graph 0.4 ms** (v0.1 Python: 3.7 ms graph, 2.2 ms no-graph) |
-| HTTP server warm, 360 requests | p50 1.36 ms, p95 8.07 ms, mean 2.65 ms |
-| HTTP server cold start (spawn to `/api/health` 200, 20 runs) | **median 15.76 ms**, min 8.98 ms, max 37.32 ms |
-| Lambda handler via RIE, 18 questions | first invoke (cold, includes RIE + spawn) 42.0 ms; **warm p50 6.14 ms, p95 16.27 ms**, mean 9.64 ms |
+| Fixture in-process ask, graph (`tinyrag bench`, 1,000 iterations) | **p50 0.5 ms, p95 3.6 ms, mean 0.85 ms** |
+| Fixture in-process ask, no graph | p50 0.1 ms, p95 0.1 ms, mean 0.14 ms |
+| Fixture `eval`, mean per question | **graph 0.9 ms, no-graph 0.1 ms** (v0.1 Python: 3.7 ms graph, 2.2 ms no-graph) |
+| HTTP server warm, 360 requests | p50 0.95 ms, p95 4.18 ms, mean 1.47 ms |
+| HTTP server cold start (spawn to `/api/health` 200, 20 runs) | **median 8.32 ms**, min 4.78 ms, max 21.54 ms |
+| Lambda handler via RIE, 18 questions | first invoke (cold, includes RIE + spawn) 43.1 ms; **warm p50 7.96 ms, p95 15.71 ms**, mean 10.68 ms |
 | 10k-chunk dense synthetic graph, one question | graph p50 about 11 ms, no-graph p50 about 6.5 ms |
 
 Go benchmarks (`cd go && go test -run=^$ -bench=. -benchtime=1s -benchmem ./internal/answer/`):
@@ -157,8 +219,8 @@ Offline mode (`./dist/tinyrag eval --index /tmp/graph.idx --gold eval/gold.jsonl
 
 | System | Accuracy | Exact evidence | Evidence recall | Single-hop | Multi-hop | Mean latency |
 |---|---|---|---|---|---|---|
-| graph + BM25 (Go) | **1.00** (18/18) | 1.00 | 1.00 | 1.00 (12/12) | 1.00 (6/6) | 0.7 ms |
-| no graph (BM25 only, Go) | **0.67** (12/18) | 0.67 | 0.83 | 1.00 (12/12) | **0.00** (0/6) | 0.4 ms |
+| graph + BM25 (Go) | **1.00** (18/18) | 1.00 | 1.00 | 1.00 (12/12) | 1.00 (6/6) | 0.9 ms |
+| no graph (BM25 only, Go) | **0.67** (12/18) | 0.67 | 0.83 | 1.00 (12/12) | **0.00** (0/6) | 0.1 ms |
 | graph + hashed words (Python v0.1 reference) | 1.00 (18/18) | 1.00 | 1.00 | 1.00 (12/12) | 1.00 (6/6) | 3.7 ms |
 | no graph (Python v0.1 reference) | 0.67 (12/18) | 0.67 | 0.83 | 1.00 (12/12) | 0.00 (0/6) | 2.2 ms |
 
@@ -262,13 +324,16 @@ go/                      Go runtime (the deployment target)
   internal/index         format.go, view.go (mmap view), bm25.go, paths.go
   internal/retrieve      retrieve.go, seeds.go, paths.go, scorer.go (the embedding seam)
   internal/answer        answer.go (offline), llm_answer.go (optional model answer)
-  internal/graph         graph.go (store), paths.go, stream.go (streaming build reads)
+  internal/graph         graph.go (store), paths.go, folder.go (incremental fold), stream.go and stream_ingest.go (streaming store reads/writes)
   internal/folderqa      one-shot folder index + question for outside harnesses
   internal/config        optional plain JSON config with defaults
-  internal/lambda, httpapi, eval, export, llm, pipeline, chunk, extract, community, summarize, textutil
+  internal/eval          eval.go (exact evidence), retrieval.go (recall@k and MRR)
+  internal/lambda, httpapi, export, llm, pipeline, chunk, extract, community, summarize, textutil
   examples               runnable example tests for the extension points
-examples/docs/           checked-in two-file fixture for tinyrag qa
+examples/docs/           checked-in two-file fixture for tinyrag qa and retrieval eval
 examples/qa_folder.sh    runnable README example for tinyrag qa
+examples/eval-retrieval.jsonl  checked-in 3-question retrieval gold set (gold_chunks + answer_span)
+examples/eval_retrieval.sh     runnable README example for tinyrag eval (docs and store modes)
 tinyrag.example.json     example config
 corpus/                  synthetic fixture corpus (5 docs)
 eval/gold.jsonl          18 synthetic gold questions
@@ -299,8 +364,8 @@ Python rules still apply there: absolute imports only, no type hints.
 The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 
 - **Synthetic fixture eval.** 18 questions over 5 documents; the graph-vs-no-graph gap is a mechanism check, not a quality claim.
-- **No embeddings in v0.2 or v0.3.** BM25 is lexical; `retrieve.Scorer` is the seam.
-- **Build-time memory.** `build` dropped from 223.0 MiB to 72.6 MiB on the 10k-chunk corpus, but `ingest` still peaks near 193 MiB on that corpus.
+- **No embeddings in v0.2.0.** BM25 is lexical; `retrieve.Scorer` is the seam.
+- **Offline memory.** On the 10k-chunk corpus, `build` dropped from 223.0 MiB to 65.5 MiB and `ingest` from 193.0 MiB to 45.8 MiB. Both still keep the folded graph or chunks in memory; see `docs/LIMITS.md`.
 - **Path cap.** At most `max_paths * 32` = 256 candidate graph paths per question.
 - **No real cloud deploy yet.** Lambda and Cloud Run are tested locally only (RIE and Docker).
 - **amd64 RIE only.** The arm64 binary is cross-compiled only; it did not run here.
@@ -311,6 +376,5 @@ The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 1. Real free-tier Lambda (arm64, 256 MB) and Cloud Run deploys, with cloud cold-start and memory numbers.
 2. Embedding backend behind `retrieve.Scorer`, a reranker, and a typed path score.
 3. A larger gold set (60+ questions, 30+ docs) with a held-out half, run by the other eval chat through `tinyrag qa`.
-4. Streaming ingest (or per-document store files) so `ingest` memory drops like `build` memory did.
-5. Run the Go LLM path against the local model and publish token counts and latency.
-6. Optional arm64 emulation, Docker image, and RIE checks in CI.
+4. Run the Go LLM path against the local model and publish token counts and latency.
+5. Optional arm64 emulation, Docker image, and RIE checks in CI.

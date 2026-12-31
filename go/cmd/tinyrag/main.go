@@ -26,8 +26,8 @@ import (
 	"github.com/jbaktir/tinyrag/internal/summarize"
 )
 
-// Version is the v0.3 Go runtime version.
-const Version = "0.3.0"
+// Version is the v0.2.0 Go runtime version.
+const Version = "0.2.0"
 
 const (
 	defaultStore   = "data/store.json"
@@ -439,12 +439,22 @@ func cmdEval(args []string) {
 	maxTokens := fs.Int("max-tokens", 0, "max tokens for an LLM answer (default: config max_tokens, 120)")
 	outPath := fs.String("out", "", "write the full JSON report here")
 	verbose := fs.Bool("verbose", false, "print every answer with citations")
+	docsDir := fs.String("docs", "", "retrieval eval: folder of text files to index")
+	storePath := fs.String("store", "", "retrieval eval: JSON store to index")
+	noGraph := fs.Bool("no-graph", false, "retrieval eval: lexical-only baseline")
 	common := addCommon(fs)
 	parseArgs(fs, args)
 	if _, err := os.Stat(*goldPath); err != nil {
 		fail("gold file not found: %s", *goldPath)
 	}
 	cfg := loadConfig(*configPath)
+	if *docsDir != "" || *storePath != "" {
+		if *docsDir != "" && *storePath != "" {
+			fail("give --docs or --store, not both")
+		}
+		cmdRetrievalEval(*docsDir, *storePath, *goldPath, *outPath, !*noGraph, *kChunks, *maxChunks, *hops, cfg, common.jsonOut)
+		return
+	}
 	index := *indexPath
 	if index == "" {
 		index = cfg.Index
@@ -580,6 +590,103 @@ func cmdQA(args []string) {
 		fail("error: %v", err)
 	}
 	printJSON(result)
+}
+
+// cmdRetrievalEval scores chunk retrieval (recall@1, recall@3, recall@5, MRR)
+// against a gold JSONL and a folder or store. JSON goes to stdout; the small
+// table goes to stderr unless --json is set.
+func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph bool, kFlag, chunksFlag, hopsFlag int, cfg config.Config, jsonOut bool) {
+	k := kFlag
+	if k <= 0 {
+		k = cfg.KChunks
+	}
+	chunks := chunksFlag
+	if chunks <= 0 {
+		chunks = cfg.MaxChunks
+	}
+	h := hopsFlag
+	if h < 0 {
+		h = cfg.Hops
+	}
+	temp, err := os.MkdirTemp("", "tinyrag-eval-")
+	if err != nil {
+		fail("cannot create temp folder: %v", err)
+	}
+	defer os.RemoveAll(temp)
+	indexPath := filepath.Join(temp, "graph.idx")
+	source := ""
+	if docsDir != "" {
+		tempStore := filepath.Join(temp, "store.json")
+		if _, err := pipeline.IngestCorpus(docsDir, tempStore, pipeline.Options{}); err != nil {
+			fail("ingest %s: %v", docsDir, err)
+		}
+		store, err := graph.LoadForIndex(tempStore)
+		if err != nil {
+			fail("read store: %v", err)
+		}
+		if len(store.Documents) == 0 {
+			fail("no documents found in %s", docsDir)
+		}
+		if _, _, err := index.BuildIndex(store, indexPath); err != nil {
+			fail("cannot build index: %v", err)
+		}
+		source = "docs:" + docsDir
+	} else {
+		store, err := graph.LoadForIndex(storePath)
+		if err != nil {
+			fail("read store %s: %v", storePath, err)
+		}
+		if len(store.Documents) == 0 {
+			fail("store is empty: %s", storePath)
+		}
+		if _, _, err := index.BuildIndex(store, indexPath); err != nil {
+			fail("cannot build index: %v", err)
+		}
+		source = "store:" + storePath
+	}
+	view, err := index.Open(indexPath)
+	if err != nil {
+		fail("cannot open index: %v", err)
+	}
+	defer view.Close()
+	items, err := eval.LoadRetrievalGold(goldPath)
+	if err != nil {
+		fail("gold: %v", err)
+	}
+	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: useGraph}
+	report := eval.RunRetrieval(view, items, opts)
+	report.Gold = goldPath
+	report.Source = source
+	if outPath != "" {
+		raw, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			fail("json error: %v", err)
+		}
+		if dir := filepath.Dir(outPath); dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fail("cannot create output folder: %v", err)
+			}
+		}
+		if err := os.WriteFile(outPath, append(raw, '\n'), 0o644); err != nil {
+			fail("cannot write report: %v", err)
+		}
+	}
+	printJSON(report)
+	if !jsonOut {
+		fmt.Fprintf(os.Stderr, "retrieval eval: n=%d source=%s graph=%t unresolved=%d\n", report.Questions, report.Source, report.Graph, report.Unresolved)
+		fmt.Fprintln(os.Stderr, "metric    score")
+		fmt.Fprintf(os.Stderr, "recall@1  %.4f\n", report.RecallAt1)
+		fmt.Fprintf(os.Stderr, "recall@3  %.4f\n", report.RecallAt3)
+		fmt.Fprintf(os.Stderr, "recall@5  %.4f\n", report.RecallAt5)
+		fmt.Fprintf(os.Stderr, "MRR       %.4f\n", report.MRR)
+		for _, row := range report.Rows {
+			mark := "MISS"
+			if row.Rank > 0 {
+				mark = "ok  "
+			}
+			fmt.Fprintf(os.Stderr, "  %s %-6s rank=%d gold=%s\n", mark, row.ID, row.Rank, listOrNone(row.GoldChunks))
+		}
+	}
 }
 
 func cmdExport(args []string) {
