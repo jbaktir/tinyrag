@@ -217,6 +217,7 @@ func listOrNone(items []string) string {
 func cmdBuild(args []string) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	storePath := fs.String("store", defaultStore, "store JSON path")
+	graphPath := fs.String("graph", "", "portable graph.jsonl file (replaces extracted nodes and edges)")
 	indexPath := fs.String("index", defaultIndex, "binary index output path")
 	seed := fs.Int64("seed", -1, "Louvain seed (default: store seed)")
 	resolution := fs.Float64("resolution", 1.0, "Louvain resolution")
@@ -244,6 +245,11 @@ func cmdBuild(args []string) {
 	}
 	if len(input.Documents) == 0 {
 		fail("store is empty: %s (run 'tinyrag ingest' first)", *storePath)
+	}
+	if strings.TrimSpace(*graphPath) != "" {
+		if err := graph.LoadGraphFile(*graphPath, input); err != nil {
+			fail("%v", err)
+		}
 	}
 	header, size, err := index.BuildIndex(input, *indexPath)
 	if err != nil {
@@ -285,6 +291,7 @@ func cmdBuild(args []string) {
 func cmdIndex(args []string) {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
 	storePath := fs.String("store", defaultStore, "store JSON path")
+	graphPath := fs.String("graph", "", "portable graph.jsonl file (replaces extracted nodes and edges)")
 	outPath := fs.String("out", defaultIndex, "binary index output path")
 	common := addCommon(fs)
 	parseArgs(fs, args)
@@ -294,6 +301,11 @@ func cmdIndex(args []string) {
 	}
 	if len(store.Documents) == 0 {
 		fail("store is empty: %s (run 'tinyrag ingest' first)", *storePath)
+	}
+	if strings.TrimSpace(*graphPath) != "" {
+		if err := graph.LoadGraphFile(*graphPath, store); err != nil {
+			fail("%v", err)
+		}
 	}
 	header, size, err := index.BuildIndex(store, *outPath)
 	if err != nil {
@@ -346,7 +358,19 @@ func cmdSummarize(args []string) {
 func printAnswer(result answer.Result, query string) {
 	fmt.Printf("Q: %s\n", query)
 	fmt.Printf("Answer: %s\n", result.Answer)
-	fmt.Printf("Citations: %s\n", listOrNone(result.Citations))
+	citationText := listOrNone(result.Citations)
+	if len(result.CitationDetails) > 0 {
+		parts := []string{}
+		for _, detail := range result.CitationDetails {
+			if detail.RelationType != "" {
+				parts = append(parts, fmt.Sprintf("%s (%s from %s)", detail.ChunkID, detail.RelationType, detail.SourceChunk))
+			} else {
+				parts = append(parts, detail.ChunkID)
+			}
+		}
+		citationText = strings.Join(parts, ", ")
+	}
+	fmt.Printf("Citations: %s\n", citationText)
 	if len(result.Paths) > 0 {
 		fmt.Println("Graph paths:")
 		for _, path := range result.Paths {
@@ -362,7 +386,11 @@ func printAnswer(result answer.Result, query string) {
 		if len(text) > 140 {
 			text = strings.TrimRight(text[:140], " ") + " ..."
 		}
-		fmt.Printf("  [%s] %s (score %.3f) %s\n", item.ChunkID, strings.Join(item.Sources, ","), item.Score, text)
+		why := ""
+		for _, pull := range item.PulledBy {
+			why += fmt.Sprintf(" [%s from %s]", pull.RelationType, pull.SourceChunk)
+		}
+		fmt.Printf("  [%s] %s%s (score %.3f) %s\n", item.ChunkID, strings.Join(item.Sources, ", "), why, item.Score, text)
 	}
 	if result.Fallback != "" {
 		fmt.Printf("fallback: %s\n", result.Fallback)
@@ -376,6 +404,7 @@ func cmdAsk(args []string) {
 	configPath := fs.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
 	indexPath := fs.String("index", "", "binary index path (default: config index, data/graph.idx)")
 	noGraph := fs.Bool("no-graph", false, "lexical-only baseline (no graph traversal)")
+	noExpand := fs.Bool("no-expand", false, "turn off the 1-hop related chunk pull (for comparison)")
 	kChunks := fs.Int("k-chunks", 0, "lexical search hits (default: config k_chunks, 4)")
 	maxChunks := fs.Int("chunks", 0, "max evidence chunks (default: config max_chunks, 4)")
 	hops := fs.Int("hops", -1, "max graph traversal hops (default: config hops, 2)")
@@ -418,7 +447,7 @@ func cmdAsk(args []string) {
 	view := openIndexOrFail(index)
 	defer view.Close()
 	opts := answer.DefaultOptions()
-	opts.Retrieve = retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: !*noGraph}
+	opts.Retrieve = retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: !*noGraph, NoExpand: *noExpand}
 	opts.MaxTokens = tokens
 	result := answer.Question(view, question, mode, client, opts)
 	if common.jsonOut {
@@ -442,6 +471,7 @@ func cmdEval(args []string) {
 	docsDir := fs.String("docs", "", "retrieval eval: folder of text files to index")
 	storePath := fs.String("store", "", "retrieval eval: JSON store to index")
 	noGraph := fs.Bool("no-graph", false, "retrieval eval: lexical-only baseline")
+	noExpand := fs.Bool("no-expand", false, "turn off the 1-hop related chunk pull (for comparison)")
 	common := addCommon(fs)
 	parseArgs(fs, args)
 	if _, err := os.Stat(*goldPath); err != nil {
@@ -452,7 +482,7 @@ func cmdEval(args []string) {
 		if *docsDir != "" && *storePath != "" {
 			fail("give --docs or --store, not both")
 		}
-		cmdRetrievalEval(*docsDir, *storePath, *goldPath, *outPath, !*noGraph, *kChunks, *maxChunks, *hops, cfg, common.jsonOut)
+		cmdRetrievalEval(*docsDir, *storePath, *goldPath, *outPath, !*noGraph, *noExpand, *kChunks, *maxChunks, *hops, cfg, common.jsonOut)
 		return
 	}
 	index := *indexPath
@@ -485,7 +515,7 @@ func cmdEval(args []string) {
 	}
 	view := openIndexOrFail(index)
 	defer view.Close()
-	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: true}
+	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: true, NoExpand: *noExpand}
 	report, err := eval.RunComparison(view, *goldPath, mode, client, opts, tokens)
 	if err != nil {
 		fail("error: %v", err)
@@ -548,6 +578,7 @@ func cmdQA(args []string) {
 	question := fs.String("question", "", "question to answer")
 	configPath := fs.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
 	noGraph := fs.Bool("no-graph", false, "lexical-only baseline (no graph traversal)")
+	noExpand := fs.Bool("no-expand", false, "turn off the 1-hop related chunk pull (for comparison)")
 	kChunks := fs.Int("k-chunks", 0, "lexical search hits (default: config k_chunks, 4)")
 	maxChunks := fs.Int("chunks", 0, "max evidence chunks (default: config max_chunks, 4)")
 	hops := fs.Int("hops", -1, "max graph traversal hops (default: config hops, 2)")
@@ -583,7 +614,7 @@ func cmdQA(args []string) {
 		fmt.Fprintf(os.Stderr, "mode: %s (%s)\n", mode, note)
 	}
 	result, err := folderqa.Run(folderqa.Options{
-		DocsDir: *docsDir, Question: *question, Mode: mode, Client: client, UseGraph: !*noGraph,
+		DocsDir: *docsDir, Question: *question, Mode: mode, Client: client, UseGraph: !*noGraph, NoExpand: *noExpand,
 		KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, MaxTokens: tokens,
 	})
 	if err != nil {
@@ -595,7 +626,7 @@ func cmdQA(args []string) {
 // cmdRetrievalEval scores chunk retrieval (recall@1, recall@3, recall@5, MRR)
 // against a gold JSONL and a folder or store. JSON goes to stdout; the small
 // table goes to stderr unless --json is set.
-func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph bool, kFlag, chunksFlag, hopsFlag int, cfg config.Config, jsonOut bool) {
+func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph, noExpand bool, kFlag, chunksFlag, hopsFlag int, cfg config.Config, jsonOut bool) {
 	k := kFlag
 	if k <= 0 {
 		k = cfg.KChunks
@@ -653,7 +684,7 @@ func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph boo
 	if err != nil {
 		fail("gold: %v", err)
 	}
-	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: useGraph}
+	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: useGraph, NoExpand: noExpand}
 	report := eval.RunRetrieval(view, items, opts)
 	report.Gold = goldPath
 	report.Source = source

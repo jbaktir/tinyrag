@@ -1,0 +1,28 @@
+# Portable graph fixture: rule chunks linked to their exception/limitation chunks.
+{"kind":"node","id":"orbit-rule","type":"rule","label":"Orbit queue rule","chunk_ids":["orbit#0000"]}
+{"kind":"node","id":"orbit-cap","type":"limitation","label":"Orbit nightly cap","chunk_ids":["orbit#0001"]}
+{"kind":"node","id":"orbit-retry-rule","type":"rule","label":"Orbit retry rule","chunk_ids":["orbit#0002"]}
+{"kind":"node","id":"orbit-retry-exception","type":"exception","label":"Orbit retry condition","chunk_ids":["orbit#0003"]}
+{"kind":"node","id":"orbit-maint-rule","type":"rule","label":"Orbit maintenance rule","chunk_ids":["orbit#0004"]}
+{"kind":"node","id":"orbit-maint-exception","type":"exception","label":"Orbit maintenance exception","chunk_ids":["orbit#0005"]}
+{"kind":"node","id":"ledger-late-rule","type":"rule","label":"Ledger late fee rule","chunk_ids":["ledger#0001"]}
+{"kind":"node","id":"ledger-late-exception","type":"exception","label":"Ledger late fee exception","chunk_ids":["ledger#0002"]}
+{"kind":"node","id":"ledger-refund-rule","type":"rule","label":"Ledger refund rule","chunk_ids":["ledger#0003"]}
+{"kind":"node","id":"ledger-refund-limitation","type":"limitation","label":"Ledger refund limitation","chunk_ids":["ledger#0004"]}
+{"kind":"node","id":"reports-retention-rule","type":"rule","label":"Beacon retention rule","chunk_ids":["reports#0001"]}
+{"kind":"node","id":"reports-retention-limitation","type":"limitation","label":"Beacon retention limitation","chunk_ids":["reports#0002"]}
+{"kind":"node","id":"reports-export-rule","type":"rule","label":"Beacon export rule","chunk_ids":["reports#0003"]}
+{"kind":"node","id":"reports-export-exception","type":"exception","label":"Beacon export exception","chunk_ids":["reports#0004"]}
+{"kind":"node","id":"access-read-rule","type":"rule","label":"Sable read access rule","chunk_ids":["access#0001"]}
+{"kind":"node","id":"access-read-limitation","type":"limitation","label":"Sable read access limitation","chunk_ids":["access#0002"]}
+{"kind":"node","id":"access-token-rule","type":"rule","label":"Sable token rule","chunk_ids":["access#0003"]}
+{"kind":"node","id":"access-token-amendment","type":"amendment","label":"Sable token amendment","chunk_ids":["access#0004"]}
+{"kind":"edge","source":"orbit-rule","target":"orbit-cap","type":"LIMITATION","chunk_ids":["orbit#0000","orbit#0001"]}
+{"kind":"edge","source":"orbit-retry-rule","target":"orbit-retry-exception","type":"EXCEPTION","chunk_ids":["orbit#0002","orbit#0003"]}
+{"kind":"edge","source":"orbit-maint-rule","target":"orbit-maint-exception","type":"EXCEPTION","chunk_ids":["orbit#0004","orbit#0005"]}
+{"kind":"edge","source":"ledger-late-rule","target":"ledger-late-exception","type":"EXCEPTION","chunk_ids":["ledger#0001","ledger#0002"]}
+{"kind":"edge","source":"ledger-refund-rule","target":"ledger-refund-limitation","type":"LIMITATION","chunk_ids":["ledger#0003","ledger#0004"]}
+{"kind":"edge","source":"reports-retention-rule","target":"reports-retention-limitation","type":"LIMITATION","chunk_ids":["reports#0001","reports#0002"]}
+{"kind":"edge","source":"reports-export-rule","target":"reports-export-exception","type":"EXCEPTION","chunk_ids":["reports#0003","reports#0004"]}
+{"kind":"edge","source":"access-read-rule","target":"access-read-limitation","type":"LIMITATION","chunk_ids":["access#0001","access#0002"]}
+{"kind":"edge","source":"access-token-rule","target":"access-token-amendment","type":"AMENDMENT","chunk_ids":["access#0003","access#0004"]}

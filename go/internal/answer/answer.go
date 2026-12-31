@@ -32,19 +32,28 @@ type RetrievalSummary struct {
 	Evidence    []string `json:"evidence"`
 }
 
+// CitationDetail shows why a citation is present. RelationType and
+// SourceChunk are set when the cited chunk was pulled from a related edge.
+type CitationDetail struct {
+	ChunkID      string `json:"chunk_id"`
+	RelationType string `json:"relation_type,omitempty"`
+	SourceChunk  string `json:"source_chunk,omitempty"`
+}
+
 // Result is one answer with citations and graph paths.
 type Result struct {
-	Answer    string              `json:"answer"`
-	Abstained bool                `json:"abstained"`
-	Citations []string            `json:"citations"`
-	Paths     []string            `json:"paths"`
-	Mode      string              `json:"mode"`
-	Model     string              `json:"model,omitempty"`
-	Evidence  []retrieve.Evidence `json:"evidence"`
-	Retrieval RetrievalSummary    `json:"retrieval"`
-	Tokens    Tokens              `json:"tokens"`
-	LatencyMs float64             `json:"latency_ms"`
-	Fallback  string              `json:"fallback,omitempty"`
+	Answer          string              `json:"answer"`
+	Abstained       bool                `json:"abstained"`
+	Citations       []string            `json:"citations"`
+	CitationDetails []CitationDetail    `json:"citation_details,omitempty"`
+	Paths           []string            `json:"paths"`
+	Mode            string              `json:"mode"`
+	Model           string              `json:"model,omitempty"`
+	Evidence        []retrieve.Evidence `json:"evidence"`
+	Retrieval       RetrievalSummary    `json:"retrieval"`
+	Tokens          Tokens              `json:"tokens"`
+	LatencyMs       float64             `json:"latency_ms"`
+	Fallback        string              `json:"fallback,omitempty"`
 }
 
 func retrievalSummary(ret retrieve.Result) RetrievalSummary {
@@ -74,7 +83,7 @@ func elapsedMs(started time.Time) float64 {
 
 func abstain(ret retrieve.Result, mode string, started time.Time, fallback string) Result {
 	return Result{
-		Answer: AbstainText, Abstained: true, Citations: []string{}, Paths: []string{},
+		Answer: AbstainText, Abstained: true, Citations: []string{}, CitationDetails: []CitationDetail{}, Paths: []string{},
 		Mode: mode, Evidence: ret.Evidence, Retrieval: retrievalSummary(ret),
 		Tokens: Tokens{}, LatencyMs: elapsedMs(started), Fallback: fallback,
 	}
@@ -145,6 +154,9 @@ func OfflineAnswer(view *index.View, query string, ret retrieve.Result, started 
 			sentenceLower := strings.ToLower(sentence)
 			graphBonus := 0.0
 			if ret.UseGraph {
+				if len(item.PulledBy) > 0 {
+					graphBonus += 2.5
+				}
 				for _, name := range endpointNames {
 					if textutil.NamedIn(sentenceLower, name) {
 						graphBonus = 2.5
@@ -198,6 +210,31 @@ func OfflineAnswer(view *index.View, query string, ret retrieve.Result, started 
 	sentenceLower := strings.ToLower(sentence)
 
 	citations := []string{chunkItem.ChunkID}
+	citationDetails := []CitationDetail{{ChunkID: chunkItem.ChunkID}}
+	appendCitation := func(chunkID, relType, sourceChunk string) {
+		if !containsString(citations, chunkID) {
+			citations = append(citations, chunkID)
+			citationDetails = append(citationDetails, CitationDetail{ChunkID: chunkID, RelationType: relType, SourceChunk: sourceChunk})
+			return
+		}
+		if relType == "" {
+			return
+		}
+		for i := range citationDetails {
+			if citationDetails[i].ChunkID == chunkID && citationDetails[i].RelationType == "" {
+				citationDetails[i].RelationType = relType
+				citationDetails[i].SourceChunk = sourceChunk
+				return
+			}
+		}
+	}
+	if ret.UseGraph {
+		for _, item := range ret.Evidence {
+			for _, pull := range item.PulledBy {
+				appendCitation(item.ChunkID, pull.RelationType, pull.SourceChunk)
+			}
+		}
+	}
 	pathsUsed := []string{}
 	if ret.UseGraph {
 		for _, path := range ret.Paths {
@@ -220,16 +257,14 @@ func OfflineAnswer(view *index.View, query string, ret retrieve.Result, started 
 			}
 			pathsUsed = append(pathsUsed, path.Text)
 			for _, chunkID := range path.Chunks {
-				if !containsString(citations, chunkID) {
-					if _, ok := view.ChunkIndexByID(chunkID); ok {
-						citations = append(citations, chunkID)
-					}
+				if _, ok := view.ChunkIndexByID(chunkID); ok {
+					appendCitation(chunkID, "", "")
 				}
 			}
 		}
 	}
 	return Result{
-		Answer: sentence, Abstained: false, Citations: citations, Paths: pathsUsed,
+		Answer: sentence, Abstained: false, Citations: citations, CitationDetails: citationDetails, Paths: pathsUsed,
 		Mode: "offline-extractive", Evidence: ret.Evidence, Retrieval: retrievalSummary(ret),
 		Tokens: Tokens{}, LatencyMs: elapsedMs(started),
 	}

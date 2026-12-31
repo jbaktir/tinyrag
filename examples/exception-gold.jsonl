@@ -1,0 +1,10 @@
+{"id":"e01","type":"exception","question":"How many Orbit tenant jobs run each night?","answer_contains":["1000"],"gold_chunks":["orbit#0001"]}
+{"id":"e02","type":"exception","question":"How many Orbit tenant jobs are allowed each night?","answer_contains":["1000"],"gold_chunks":["orbit#0001"]}
+{"id":"e03","type":"exception","question":"When are failed Orbit tenant jobs retried?","answer_contains":["timeout"],"gold_chunks":["orbit#0003"]}
+{"id":"e04","type":"exception","question":"When does Ledger charge no late fee on overdue invoices?","answer_contains":["payment plan"],"gold_chunks":["ledger#0002"]}
+{"id":"e05","type":"exception","question":"How much can Ledger refund on an invoice overpayment?","answer_contains":["500"],"gold_chunks":["ledger#0004"]}
+{"id":"e06","type":"exception","question":"How long does Beacon share usage reports with Helios teams?","answer_contains":["seven days"],"gold_chunks":["reports#0002"]}
+{"id":"e07","type":"exception","question":"Which format does Beacon send usage reports as each week?","answer_contains":["CSV"],"gold_chunks":["reports#0004"]}
+{"id":"e08","type":"exception","question":"How long can Sable allow Helios services to read audit logs?","answer_contains":["30 days"],"gold_chunks":["access#0002"]}
+{"id":"e09","type":"exception","question":"How long do Sable access tokens for Helios services last?","answer_contains":["15 minutes"],"gold_chunks":["access#0004"]}
+{"id":"e10","type":"exception","question":"How many Orbit tenant jobs can start each night?","answer_contains":["1000"],"gold_chunks":["orbit#0001"]}

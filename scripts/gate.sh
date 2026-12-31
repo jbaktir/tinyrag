@@ -94,6 +94,10 @@ PY
   echo "== README example: tinyrag eval (retrieval) on examples/docs =="
   bash examples/eval_retrieval.sh
 
+  echo
+  echo "== README example: portable graph.jsonl and related-chunk pull =="
+  bash examples/graph_example.sh
+
   RIE_BIN=""
   for candidate in "$HOME/.local/bin/aws-lambda-rie" "$HOME/.local/bin/aws-lambda-rie-v1.20"; do
     if [ -x "$candidate" ]; then

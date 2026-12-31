@@ -37,6 +37,10 @@ const Version = 2
 // HeaderSize is the fixed header size in bytes.
 const HeaderSize = 136
 
+// Header flag bits. FlagExternalGraph marks an index whose nodes and edges
+// came from a portable graph file instead of the fallback text extractor.
+const FlagExternalGraph uint32 = 1 << 0
+
 const (
 	nodeRecSize  = 64
 	aliasRecSize = 8
@@ -363,8 +367,12 @@ func BuildBytes(store *graph.Store) ([]byte, error) {
 		postingCount += count
 	}
 
+	flags := uint32(0)
+	if store.ExternalGraph {
+		flags = FlagExternalGraph
+	}
 	header := Header{
-		Version: Version, Flags: 0,
+		Version: Version, Flags: flags,
 		NodeCount: uint32(len(nodes)), EdgeCount: uint32(len(edges)), ChunkCount: uint32(len(chunks)),
 		AliasCount: uint32(len(aliasRefs)), TermCount: uint32(len(terms)), PostingCount: postingCount,
 	}

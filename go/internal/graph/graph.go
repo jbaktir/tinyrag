@@ -105,8 +105,10 @@ type Store struct {
 	Summaries    map[string]*Summary      `json:"summaries"`
 
 	Path string `json:"-"`
-	adj  map[string]map[string]float64
-	out  map[string][]string
+	// ExternalGraph is set when nodes and edges came from a portable graph file.
+	ExternalGraph bool `json:"-"`
+	adj           map[string]map[string]float64
+	out           map[string][]string
 }
 
 // NewStore returns an empty store.

@@ -6,9 +6,14 @@ All notable changes to tinyrag. Format follows Keep a Changelog. Fixed headings:
 
 ### Added
 
+- Portable `graph.jsonl` input for `tinyrag build --graph FILE` and `tinyrag index --graph FILE`: one node or edge JSON object per line; a bad line fails with the file and line number. Without the file, tinyrag falls back to text extraction exactly as before. The index records the external-graph flag; the loader lives in `internal/graph/graphfile.go`.
+- Related-chunk pull for graph-file indexes: each top lexical hit pulls up to 4 chunks on touching edges, ordered EXCEPTION, LIMITATION, then other types; every pulled chunk carries `pulled_by` (`relation_type`, `source_chunk`) and answers carry `citation_details`. `--no-expand` turns the pull off for comparison.
+- Exception fixture and runnable example: `examples/exception-corpus/`, `examples/exception-graph.jsonl`, `examples/exception-gold.jsonl` (10 questions), and `examples/graph_example.sh` (run by the gate). Expand 1.00, keyword-only 0.00, `--no-expand` 0.00.
 - `eval/pdf-domains/`: cross-domain PDF retrieval benchmark (32 official PDFs in 11 use cases, 162 chunks, 300 questions, 12 cross-domain). Committed scripts, manifest, chunks, questions, results and `RESULTS.md`; the 261 MB `corpus/` and generated `text/`/`work/` are gitignored and rebuilt by `scripts/fetch_pdfs.py` (manifest SHA-256 proves the corpus). `eval_retrieval.py` scores Go (BM25 control, graph on) and Python v0.1 (graph on, no-graph baseline) with time and peak memory, per-use-case tables, cross-domain breakdown and worst academic misses.
 
 ### Changed
+
+- README states plainly that chunking, extraction, graph build and embeddings happen offline outside Lambda; the Lambda only loads the prebuilt index and answers. `docs/LIMITS.md` documents the static graph file, pull cap/order, strict loader, and synthetic-fixture limits.
 
 ### Fixed
 

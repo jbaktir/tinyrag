@@ -162,6 +162,9 @@ func (v *View) Header() Header {
 	return v.header
 }
 
+// ExternalGraph reports whether the index graph came from a graph file.
+func (v *View) ExternalGraph() bool { return v.header.Flags&FlagExternalGraph != 0 }
+
 // Size returns the mapped file size in bytes.
 func (v *View) Size() int {
 	return len(v.data)

@@ -6,12 +6,16 @@ package retrieve
 import (
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/jbaktir/tinyrag/internal/index"
 )
 
 // MaxFocusPaths is the maximum number of focus paths kept.
 const MaxFocusPaths = 3
+
+// MaxPulledChunks is the cap on 1-hop related chunks pulled from top hits.
+const MaxPulledChunks = 4
 
 // Options controls retrieval.
 type Options struct {
@@ -20,6 +24,8 @@ type Options struct {
 	MaxChunks int
 	MaxPaths  int
 	UseGraph  bool
+	// NoExpand turns off the 1-hop related chunk pull for comparison.
+	NoExpand bool
 	// Scorer replaces the default BM25 scorer when set.
 	Scorer Scorer
 }
@@ -29,14 +35,22 @@ func DefaultOptions() Options {
 	return Options{KChunks: 4, Hops: 2, MaxChunks: 4, MaxPaths: 8, UseGraph: true}
 }
 
+// PullInfo says why a related chunk was pulled: its relation type and the
+// top-hit source chunk that linked to it.
+type PullInfo struct {
+	RelationType string `json:"relation_type"`
+	SourceChunk  string `json:"source_chunk"`
+}
+
 // Evidence is one evidence chunk with its score and sources.
 type Evidence struct {
-	ChunkID string   `json:"chunk_id"`
-	DocID   string   `json:"doc_id"`
-	Heading string   `json:"heading"`
-	Text    string   `json:"text"`
-	Score   float64  `json:"score"`
-	Sources []string `json:"sources"`
+	ChunkID  string     `json:"chunk_id"`
+	DocID    string     `json:"doc_id"`
+	Heading  string     `json:"heading"`
+	Text     string     `json:"text"`
+	Score    float64    `json:"score"`
+	Sources  []string   `json:"sources"`
+	PulledBy []PullInfo `json:"pulled_by,omitempty"`
 }
 
 // LexicalHit is one BM25 hit summary.
@@ -110,6 +124,118 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 	if !opts.UseGraph {
 		result.Evidence = rankEvidence(evidence, opts.MaxChunks)
 		return result
+	}
+
+	if view.ExternalGraph() && !opts.NoExpand {
+		type pullCandidate struct {
+			priority int
+			relType  string
+			hitOrder int
+			edgeIdx  uint32
+			source   string
+			target   uint32
+			directed bool
+		}
+		containsChunk := func(list []uint32, target uint32) bool {
+			for _, ci := range list {
+				if ci == target {
+					return true
+				}
+			}
+			return false
+		}
+		candidates := []pullCandidate{}
+		for hitOrder, hit := range hits {
+			for ei := uint32(0); ei < uint32(view.EdgeCount()); ei++ {
+				edgeChunks := view.EdgeChunks(ei)
+				touches := false
+				for _, ci := range edgeChunks {
+					if ci == hit.ChunkIdx {
+						touches = true
+						break
+					}
+				}
+				if !touches {
+					continue
+				}
+				relType := strings.ToUpper(view.EdgeType(ei))
+				priority := 2
+				switch relType {
+				case "EXCEPTION":
+					priority = 0
+				case "LIMITATION":
+					priority = 1
+				}
+				sourceNode := view.EdgeSource(ei)
+				targetNode := view.EdgeTarget(ei)
+				hitIsSource := containsChunk(view.NodeChunks(sourceNode), hit.ChunkIdx)
+				for _, ci := range edgeChunks {
+					if ci == hit.ChunkIdx {
+						continue
+					}
+					candidates = append(candidates, pullCandidate{
+						priority: priority, relType: relType, hitOrder: hitOrder,
+						edgeIdx: ei, source: hit.ChunkID, target: ci,
+						directed: hitIsSource && containsChunk(view.NodeChunks(targetNode), ci),
+					})
+				}
+			}
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			a, b := candidates[i], candidates[j]
+			if a.priority != b.priority {
+				return a.priority < b.priority
+			}
+			if a.relType != b.relType {
+				return a.relType < b.relType
+			}
+			if a.hitOrder != b.hitOrder {
+				return a.hitOrder < b.hitOrder
+			}
+			return a.edgeIdx < b.edgeIdx
+		})
+		pulled := 0
+		for _, candidate := range candidates {
+			if pulled >= MaxPulledChunks {
+				break
+			}
+			targetID := view.ChunkID(candidate.target)
+			if targetID == candidate.source {
+				continue
+			}
+			pull := PullInfo{RelationType: candidate.relType, SourceChunk: candidate.source}
+			if existing := evidence[targetID]; existing != nil {
+				// Existing lexical evidence is only tagged when the edge points
+				// from the top hit to this chunk.
+				if !candidate.directed {
+					continue
+				}
+				hasPull := false
+				for _, item := range existing.PulledBy {
+					if item == pull {
+						hasPull = true
+						break
+					}
+				}
+				if !hasPull {
+					existing.PulledBy = append(existing.PulledBy, pull)
+					if !containsString(existing.Sources, "expand") {
+						existing.Sources = append(existing.Sources, "expand")
+					}
+					existing.Score = 1.8 - 0.02*float64(pulled)
+					pulled++
+				}
+				continue
+			}
+			score := 1.8 - 0.02*float64(pulled)
+			evidence[targetID] = &Evidence{
+				ChunkID: targetID, DocID: view.ChunkDocID(candidate.target), Heading: view.ChunkHeading(candidate.target),
+				Text: view.ChunkText(candidate.target), Score: score, Sources: []string{"expand"},
+				PulledBy: []PullInfo{pull},
+			}
+			evidenceOrder = append(evidenceOrder, targetID)
+			pulled++
+		}
 	}
 
 	seeds := FindSeedNodes(view, query, 2)
@@ -211,6 +337,9 @@ func rankEvidence(evidence map[string]*Evidence, maxChunks int) []Evidence {
 		copied := *item
 		copied.Score = round4(copied.Score)
 		copied.Sources = append([]string{}, item.Sources...)
+		if len(item.PulledBy) > 0 {
+			copied.PulledBy = append([]PullInfo{}, item.PulledBy...)
+		}
 		items = append(items, copied)
 	}
 	sort.SliceStable(items, func(i, j int) bool {

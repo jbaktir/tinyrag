@@ -11,6 +11,16 @@ This file lists what tinyrag v0.2.0 does not do, what was measured, and what was
 - **Extraction is rules-based in offline mode.** Capitalised name phrases plus a small cue-verb list. It misses pronouns, coreference, facts without a cue verb, and lowercase names. The optional LLM extractor exists but was not run against a real model here.
 - **No embeddings in v0.2.0.** BM25 is lexical. Synonyms, paraphrase, and word forms beyond simple prefix/stem matches are invisible. `retrieve.Scorer` is the documented seam; see `go/examples/scorer_example_test.go`.
 
+## Portable graph file and related-chunk pull
+
+- **The graph builder is a separate system.** Tinyrag only consumes a finished `graph.jsonl` at build time. This repo does not include the builder. Chunking, extraction, the graph build and any embeddings happen offline, outside Lambda; the Lambda only loads the prebuilt index and answers.
+- **Fallback extraction is unchanged.** When no `--graph` file is given, tinyrag builds the graph with its own offline text rules exactly as in v0.2.0. The related-chunk pull only runs for indexes marked as built from a graph file, so fallback indexes keep their old behaviour and numbers.
+- **The pull is a simple 1-hop rule, not a legal reasoner.** For each top lexical hit, tinyrag pulls the chunks on edges touching it, capped at 4, ordered `EXCEPTION`, `LIMITATION`, then the other edge types alphabetically. It does not check whether the relation is logically relevant, resolve contradictions, or follow 2-hop exception chains. If the graph file leaves out an exception edge, the exception chunk is not pulled.
+- **The pull depends on edge direction for chunks already found lexically.** A chunk that is already a lexical hit is only tagged as pulled when the edge points from the top-hit source node chunk to the target node chunk. A new chunk reached from either side is pulled. This avoids boosting a rule chunk just because its exception was also a lexical hit.
+- **The exception fixture is synthetic and small.** 10 questions over 4 short documents and a hand-written graph file. Expand scores 1.00, keyword-only 0.00, and `--no-expand` 0.00. This proves the pull and citation path works; it does not prove general exception recall on real documents. The separate PDF eval will later add exception-type questions.
+- **Graph file validation is strict.** Unknown chunk ids, undeclared edge nodes, duplicate ids or edges, missing fields, and bad JSON all fail the build with the file and line number. Extra fields are ignored; comments start with `#`.
+- **No graph edits at query time.** The index is read-only and static. A new graph file needs a rebuild of the index.
+
 ## Runtime limits
 
 - **Path candidate cap is 256.** Retrieval scores at most `max_paths * 32` (default 8 * 32 = 256) graph paths per question. A relevant path outside the first 256 discovered paths is missed. On the dense 10k-chunk synthetic graph, ask latency is about 11 ms p50, not single-digit.

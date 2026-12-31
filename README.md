@@ -10,6 +10,8 @@ The gate builds the binaries, runs the Python and Go unit tests and benchmarks, 
 
 `tinyrag` turns a small corpus into a graph, answers questions from a prebuilt binary index, and scores itself against a no-graph baseline. The Go runtime in `go/` is the deployment target: standard library only, zero third-party modules, `CGO_ENABLED=0`. The first version (Python, standard library only) stays in `graphrag/` as the readable reference.
 
+**Offline build, online answer.** Chunking, extraction, the graph build and any embeddings happen offline, outside Lambda. The Lambda only loads the prebuilt index and answers. The graph can come from a separate graph-building system through `tinyrag build --graph graph.jsonl`; when no graph file is given, tinyrag falls back to its own offline text extraction.
+
 ## What it does
 
 ```
@@ -53,6 +55,45 @@ bash scripts/build.sh
 ```
 
 CLI steps: `ingest`, `build`, `index`, `summarize`, `ask`, `qa`, `eval`, `export`, `bench`, `version`. Each step runs alone.
+
+## Portable graph file (`graph.jsonl`) and related-chunk pull
+
+A separate graph builder can own the graph. Tinyrag consumes its finished graph file when it builds the index. The file is a portable line-per-line JSON format (JSONL): one object per line, blank lines and lines starting with `#` are skipped.
+
+| Line kind | Required fields | Meaning |
+|---|---|---|
+| node | `kind: "node"`, `id`, `type`, `label`, `chunk_ids` | one graph node; `chunk_ids` are the chunks it comes from |
+| edge | `kind: "edge"`, `source`, `target`, `type`, `chunk_ids` | one directed edge from `source` node to `target` node; `chunk_ids` are the chunks the edge connects (source chunk first is a good convention) |
+
+```json
+{"kind":"node","id":"orbit-rule","type":"rule","label":"Orbit queue rule","chunk_ids":["orbit#0000"]}
+{"kind":"node","id":"orbit-cap","type":"limitation","label":"Orbit nightly cap","chunk_ids":["orbit#0001"]}
+{"kind":"edge","source":"orbit-rule","target":"orbit-cap","type":"LIMITATION","chunk_ids":["orbit#0000","orbit#0001"]}
+```
+
+The loader is strict. A bad line fails the build with a message that names the file and line number: invalid JSON, missing field, unknown kind, duplicate id, duplicate edge, undeclared edge node, or an unknown chunk id all fail.
+
+```bash
+# build from a separate graph file; chunks still come from the store
+./dist/tinyrag ingest examples/exception-corpus --store /tmp/store.json
+./dist/tinyrag build --store /tmp/store.json --graph examples/exception-graph.jsonl --index /tmp/graph.idx
+./dist/tinyrag ask "How many Orbit tenant jobs can run per night?" --index /tmp/graph.idx
+```
+
+`tinyrag index --graph FILE` does the same without communities. If `--graph` is absent, tinyrag works exactly as before and extraction from text stays as the fallback. The index records whether its graph came from a graph file, so a fallback index keeps its old behaviour.
+
+**Related-chunk pull.** For an index built from a graph file, each top lexical hit pulls the chunks on edges touching it (1-hop). At most 4 chunks are pulled per question (`retrieve.MaxPulledChunks`). Pulls are ordered by edge type: `EXCEPTION` first, then `LIMITATION`, then the other edge types in alphabetical order. A chunk that is already a lexical hit is only tagged when the edge points from the top hit to it. Every pulled chunk carries `pulled_by` (`relation_type` and `source_chunk`), and the answer has `citation_details` with the same relation type and source chunk. Example text output: `Citations: orbit#0001 (LIMITATION from orbit#0000), ...`. Path expansion still runs after this pull and is unchanged.
+
+Add `--no-expand` to `ask`, `eval`, or `qa` to turn the pull off for comparison. `--no-graph` also turns it off and is the keyword-only baseline.
+
+Checked-in example run by the gate (`examples/exception-corpus/`, `examples/exception-graph.jsonl`, `examples/exception-gold.jsonl`, 10 questions):
+
+```bash
+bash scripts/build.sh
+bash examples/graph_example.sh
+```
+
+Measured on the 10-question exception fixture: **expand 1.00 (10/10)** with citations showing the exception/limitation chunk, **keyword-only 0.00 (0/10)**, and **`--no-expand` 0.00 (0/10)**. The top lexical hit is the rule chunk for every question; the answer sits in the linked exception or limitation chunk. `go test ./internal/eval` checks this fixture; `go test ./internal/graph` checks bad graph lines; `go test ./internal/retrieve` checks the 4-chunk cap, type order, `--no-expand`, and that fallback indexes do not expand. See `docs/LIMITS.md` for what this does not prove.
 
 ## Cross-domain folder command
 
@@ -159,6 +200,7 @@ Every extension point has a runnable example that a test runs:
 | Folder command for harnesses | `tinyrag qa` / `internal/folderqa` | `bash examples/qa_folder.sh` (run by the gate and by `internal/folderqa` tests) |
 | Retrieval eval for harnesses | `tinyrag eval --docs/--store` / `internal/eval/retrieval.go` | `bash examples/eval_retrieval.sh` (run by the gate; gold format in "Retrieval eval") |
 | Optional LLM answerer | `mode=llm` / `mode=auto` over `net/http` | `go test ./internal/answer -run TestLLMAnswer` (stub OpenAI server; no real model run) |
+| Portable graph file + related-chunk pull | `tinyrag build --graph FILE` / `internal/graph/graphfile.go` | `bash examples/graph_example.sh` (run by the gate; fixture in `examples/exception-*`) |
 
 The BM25 default is `retrieve.BM25Scorer`. To add embeddings, implement `Scorer` and pass it in `Options.Scorer`. The index format is one string blob plus fixed tables, so a vector table fits as a new section without changing the view API. Runtime packages `index`, `retrieve`, and `answer` never import `encoding/json`; a test enforces this.
 
@@ -334,6 +376,10 @@ examples/docs/           checked-in two-file fixture for tinyrag qa and retrieva
 examples/qa_folder.sh    runnable README example for tinyrag qa
 examples/eval-retrieval.jsonl  checked-in 3-question retrieval gold set (gold_chunks + answer_span)
 examples/eval_retrieval.sh     runnable README example for tinyrag eval (docs and store modes)
+examples/exception-corpus/     rule + exception/limitation fixture docs for the graph.jsonl example
+examples/exception-graph.jsonl hand-written portable graph fixture
+examples/exception-gold.jsonl  10-question exception gold set
+examples/graph_example.sh      runnable README example for --graph and related-chunk pull
 tinyrag.example.json     example config
 corpus/                  synthetic fixture corpus (5 docs)
 eval/gold.jsonl          18 synthetic gold questions
@@ -363,7 +409,8 @@ Python rules still apply there: absolute imports only, no type hints.
 
 The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 
-- **Synthetic fixture eval.** 18 questions over 5 documents; the graph-vs-no-graph gap is a mechanism check, not a quality claim.
+- **Synthetic fixture eval.** 18 questions over 5 documents; the graph-vs-no-graph gap is a mechanism check, not a quality claim. The 10-question exception fixture is also synthetic and only proves the pull mechanism.
+- **Portable graph file is static.** Tinyrag loads the graph file at build time; it does not run the graph builder or update the graph at query time. The builder lives in its own repo.
 - **No embeddings in v0.2.0.** BM25 is lexical; `retrieve.Scorer` is the seam.
 - **Offline memory.** On the 10k-chunk corpus, `build` dropped from 223.0 MiB to 65.5 MiB and `ingest` from 193.0 MiB to 45.8 MiB. Both still keep the folded graph or chunks in memory; see `docs/LIMITS.md`.
 - **Path cap.** At most `max_paths * 32` = 256 candidate graph paths per question.

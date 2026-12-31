@@ -25,6 +25,7 @@ type Options struct {
 	Mode      string
 	Client    *llm.Client
 	UseGraph  bool
+	NoExpand  bool
 	KChunks   int
 	Hops      int
 	MaxChunks int
@@ -68,6 +69,7 @@ func Run(opts Options) (answer.Result, error) {
 
 	retrieval := retrieve.DefaultOptions()
 	retrieval.UseGraph = opts.UseGraph
+	retrieval.NoExpand = opts.NoExpand
 	if opts.KChunks > 0 {
 		retrieval.KChunks = opts.KChunks
 	}
