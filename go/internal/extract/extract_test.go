@@ -1,6 +1,9 @@
 package extract
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestExtractOfflineRelations(t *testing.T) {
 	text := "Helios is a data platform built by Kestrel Labs. Helios uses Orbit for job scheduling. Orbit is used by Beacon. Tessa Ward works at Kestrel Labs."
@@ -101,5 +104,39 @@ func TestParseExtractionJSONTable(t *testing.T) {
 				t.Errorf("type = %q, want %q", result.Entities[0].Type, tc.checkType)
 			}
 		})
+	}
+}
+
+func TestExtractEntitiesUnicodeOffsets(t *testing.T) {
+	// U+0130 expands under lowercasing, U+2126 and U+FB01 shrink. Mix them
+	// before a capitalised entity so any mixed-offset slicing would panic.
+	text := strings.Repeat("İ", 5) + " " + strings.Repeat("Ω", 60) + " " + strings.Repeat("ﬁ", 10) + " ǰǰǰǰǰǰǰ ǰǰǰǰ " + "Acme Labs uses Orbit for İstanbul ﬁnance."
+	mentions := ExtractEntitiesFromText(text)
+	if len(mentions) == 0 {
+		t.Fatalf("no entities found")
+	}
+	for _, item := range mentions {
+		if item.start < 0 || item.end > len(text) || item.start >= item.end {
+			t.Fatalf("bad span for %q: %d..%d (len %d)", item.name, item.start, item.end, len(text))
+		}
+		span := text[item.start:item.end]
+		if span == "" {
+			t.Fatalf("empty span for %q", item.name)
+		}
+	}
+	result := ExtractOffline(text)
+	var relation *Relation
+	for i := range result.Relations {
+		rel := result.Relations[i]
+		if rel.Source == "Acme Labs" && rel.Type == "USES" && rel.Target == "Orbit" {
+			relation = &result.Relations[i]
+			break
+		}
+	}
+	if relation == nil {
+		t.Fatalf("missing Acme Labs USES Orbit relation: %+v", result.Relations)
+	}
+	if relation.Evidence != text {
+		t.Fatalf("cue offsets misaligned with unicode text: evidence = %q", relation.Evidence)
 	}
 }

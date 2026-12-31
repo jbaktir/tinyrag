@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -53,7 +54,7 @@ func addCommon(fs *flag.FlagSet) *commonFlags {
 	return common
 }
 
-func prepareMode(mode, baseURL, model string) (string, *llm.Client, string) {
+func prepareMode(mode, baseURL, model string) (string, *llm.Client, string, error) {
 	requested := strings.ToLower(strings.TrimSpace(mode))
 	if requested == "" {
 		requested = strings.ToLower(strings.TrimSpace(os.Getenv("TINYRAG_MODE")))
@@ -62,7 +63,7 @@ func prepareMode(mode, baseURL, model string) (string, *llm.Client, string) {
 		requested = "offline"
 	}
 	if requested == "offline" || requested == "none" || requested == "fake" {
-		return "offline", nil, "offline mode (no model calls)"
+		return "offline", nil, "offline mode (no model calls)", nil
 	}
 	url := baseURL
 	if url == "" {
@@ -72,14 +73,20 @@ func prepareMode(mode, baseURL, model string) (string, *llm.Client, string) {
 		url = llm.DefaultBaseURL
 	}
 	client := llm.New(url, model)
-	if client.Available() {
-		modelName, err := client.ResolveModel()
-		if err != nil {
-			return "offline", nil, "fallback to offline: " + err.Error()
+	if err := client.Check(); err != nil {
+		if errors.Is(err, llm.ErrUnauthorized) {
+			return "", nil, "", fmt.Errorf("model endpoint %s: %w", client.BaseURL, err)
 		}
-		return "llm", client, fmt.Sprintf("using model %s at %s", modelName, client.BaseURL)
+		return "offline", nil, "fallback to offline: " + err.Error(), nil
 	}
-	return "offline", nil, "fallback to offline: no model answers at " + client.BaseURL + "/models"
+	modelName, err := client.ResolveModel()
+	if err != nil {
+		if errors.Is(err, llm.ErrUnauthorized) {
+			return "", nil, "", fmt.Errorf("model endpoint %s: %w", client.BaseURL, err)
+		}
+		return "offline", nil, "fallback to offline: " + err.Error(), nil
+	}
+	return "llm", client, fmt.Sprintf("using model %s at %s", modelName, client.BaseURL), nil
 }
 
 // parseArgs lets flags appear before or after positional arguments. Go's flag
@@ -173,7 +180,10 @@ func cmdIngest(args []string) {
 	if len(positional) > 0 {
 		corpusDir = positional[0]
 	}
-	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	mode, client, note, err := prepareMode(common.mode, common.baseURL, common.model)
+	if err != nil {
+		fail("error: %v", err)
+	}
 	if !common.jsonOut {
 		fmt.Printf("mode: %s (%s)\n", mode, note)
 	}
@@ -325,7 +335,10 @@ func cmdSummarize(args []string) {
 	common := addCommon(fs)
 	parseArgs(fs, args)
 	store := loadStoreOrFail(*storePath)
-	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	mode, client, note, err := prepareMode(common.mode, common.baseURL, common.model)
+	if err != nil {
+		fail("error: %v", err)
+	}
 	if !common.jsonOut {
 		fmt.Printf("mode: %s (%s)\n", mode, note)
 	}
@@ -440,7 +453,10 @@ func cmdAsk(args []string) {
 	if strings.TrimSpace(modeInput) == "" && strings.TrimSpace(os.Getenv("TINYRAG_MODE")) == "" {
 		modeInput = cfg.Mode
 	}
-	mode, client, note := prepareMode(modeInput, common.baseURL, common.model)
+	mode, client, note, err := prepareMode(modeInput, common.baseURL, common.model)
+	if err != nil {
+		fail("error: %v", err)
+	}
 	if !common.jsonOut {
 		fmt.Printf("mode: %s (%s)\n", mode, note)
 	}
@@ -449,7 +465,10 @@ func cmdAsk(args []string) {
 	opts := answer.DefaultOptions()
 	opts.Retrieve = retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: !*noGraph, NoExpand: *noExpand}
 	opts.MaxTokens = tokens
-	result := answer.Question(view, question, mode, client, opts)
+	result, err := answer.Question(view, question, mode, client, opts)
+	if err != nil {
+		fail("error: %v", err)
+	}
 	if common.jsonOut {
 		printJSON(result)
 		return
@@ -509,7 +528,10 @@ func cmdEval(args []string) {
 	if strings.TrimSpace(modeInput) == "" && strings.TrimSpace(os.Getenv("TINYRAG_MODE")) == "" {
 		modeInput = cfg.Mode
 	}
-	mode, client, note := prepareMode(modeInput, common.baseURL, common.model)
+	mode, client, note, err := prepareMode(modeInput, common.baseURL, common.model)
+	if err != nil {
+		fail("error: %v", err)
+	}
 	if !common.jsonOut {
 		fmt.Printf("mode: %s (%s)\n", mode, note)
 	}
@@ -609,7 +631,10 @@ func cmdQA(args []string) {
 	if strings.TrimSpace(modeInput) == "" && strings.TrimSpace(os.Getenv("TINYRAG_MODE")) == "" {
 		modeInput = cfg.Mode
 	}
-	mode, client, note := prepareMode(modeInput, common.baseURL, common.model)
+	mode, client, note, err := prepareMode(modeInput, common.baseURL, common.model)
+	if err != nil {
+		fail("error: %v", err)
+	}
 	if !common.jsonOut {
 		fmt.Fprintf(os.Stderr, "mode: %s (%s)\n", mode, note)
 	}
@@ -761,12 +786,12 @@ func cmdBench(args []string) {
 		local := opts
 		local.UseGraph = useGraph
 		for _, question := range questions {
-			_ = answer.Question(view, question, "offline", nil, answer.Options{Retrieve: local, MaxTokens: 120})
+			_, _ = answer.Question(view, question, "offline", nil, answer.Options{Retrieve: local, MaxTokens: 120})
 		}
 		latencies := make([]float64, 0, *iterations)
 		for i := 0; i < *iterations; i++ {
 			question := questions[i%len(questions)]
-			result := answer.Question(view, question, "offline", nil, answer.Options{Retrieve: local, MaxTokens: 120})
+			result, _ := answer.Question(view, question, "offline", nil, answer.Options{Retrieve: local, MaxTokens: 120})
 			latencies = append(latencies, result.LatencyMs)
 		}
 		sorted := append([]float64{}, latencies...)

@@ -282,8 +282,9 @@ func DefaultOptions() Options {
 }
 
 // Question runs retrieval and answering. In offline mode it never uses the
-// network; in llm mode a failed or uncited reply falls back to offline.
-func Question(view *index.View, query, mode string, client *llm.Client, opts Options) Result {
+// network; in llm mode a failed or uncited reply falls back to offline, except
+// an HTTP 401 from the endpoint, which is returned as an error.
+func Question(view *index.View, query, mode string, client *llm.Client, opts Options) (Result, error) {
 	started := time.Now()
 	ret := retrieve.Retrieve(view, query, opts.Retrieve)
 	if mode == "llm" && client != nil {
@@ -293,7 +294,7 @@ func Question(view *index.View, query, mode string, client *llm.Client, opts Opt
 		}
 		return llmAnswer(view, query, ret, client, started, maxTokens)
 	}
-	return OfflineAnswer(view, query, ret, started)
+	return OfflineAnswer(view, query, ret, started), nil
 }
 
 func containsString(items []string, target string) bool {

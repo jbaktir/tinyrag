@@ -345,7 +345,7 @@ Repeated runs here measured peak RSS between 11.0 and 12.6 MB (VmHWM/VmRSS sampl
 
 ## Optional local LLM
 
-`--mode llm` / `--mode auto` use an OpenAI-compatible endpoint over `net/http` (default `http://127.0.0.1:18020/v1`, overrides `--base-url`, `--model`, `TINYRAG_BASE_URL`). `--mode offline` is the default and never touches the network. A missing endpoint falls back to offline with a printed reason; LLM answers must cite evidence chunk ids or the offline answer is used. Citation checking and fallback are tested against a stub OpenAI server (`go/internal/answer/llm_answer_test.go`). The Go LLM path was not run against a real model (the box GPU was busy). The offline path, which is the deployment path, is fully tested.
+`--mode llm` / `--mode auto` use an OpenAI-compatible endpoint over `net/http` (default `http://127.0.0.1:18020/v1`, overrides `--base-url`, `--model`, `TINYRAG_BASE_URL`). The client reads the bearer key from `VLLM_API_KEY` and sends `Authorization: Bearer <key>` on `/models` and `/chat/completions`. `--mode offline` is the default and never touches the network. A missing endpoint falls back to offline with a printed reason. An HTTP 401 fails loudly with an error that names `VLLM_API_KEY`; it does not silently fall back to offline. LLM answers must cite evidence chunk ids or the offline answer is used. Citation checking, bearer auth, 401 handling, and fallback are tested against stub OpenAI servers (`go/internal/llm/llm_test.go`, `go/internal/answer/llm_answer_test.go`, `go/cmd/tinyrag/main_test.go`). The Go LLM path was not run against a real model (the box GPU was busy). The offline path, which is the deployment path, is fully tested.
 
 ## Tests
 
@@ -416,7 +416,7 @@ The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 - **Path cap.** At most `max_paths * 32` = 256 candidate graph paths per question.
 - **No real cloud deploy yet.** Lambda and Cloud Run are tested locally only (RIE and Docker).
 - **amd64 RIE only.** The arm64 binary is cross-compiled only; it did not run here.
-- **LLM path untested against a real model.** It is stub-tested and falls back to offline.
+- **LLM path untested against a real model.** It is stub-tested, sends `VLLM_API_KEY` as a bearer key, and fails loudly on HTTP 401; other endpoint errors still fall back to offline.
 
 ## What comes next
 

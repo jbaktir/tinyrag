@@ -1,6 +1,7 @@
 package answer
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 	"time"
@@ -46,31 +47,36 @@ func buildLLMPrompt(query string, ret retrieve.Result) string {
 	return strings.Join(lines, "\n")
 }
 
-func llmAnswer(view *index.View, query string, ret retrieve.Result, client *llm.Client, started time.Time, maxTokens int) Result {
+func llmAnswer(view *index.View, query string, ret retrieve.Result, client *llm.Client, started time.Time, maxTokens int) (Result, error) {
 	evidenceIDs := []string{}
 	for _, item := range ret.Evidence {
 		evidenceIDs = append(evidenceIDs, item.ChunkID)
 	}
 	if len(evidenceIDs) == 0 {
-		return abstain(ret, "llm", started, "")
+		return abstain(ret, "llm", started, ""), nil
 	}
 	user := buildLLMPrompt(query, ret)
 	reply, err := client.Chat(AnswerSystem, user, maxTokens)
 	if err != nil {
-		return OfflineAnswer(view, query, ret, started)
+		if errors.Is(err, llm.ErrUnauthorized) {
+			return Result{}, err
+		}
+		result := OfflineAnswer(view, query, ret, started)
+		result.Fallback = "llm error: " + err.Error()
+		return result, nil
 	}
 	content := strings.Join(strings.Fields(reply.Content), " ")
 	tokens := Tokens{Prompt: reply.PromptTokens, Completion: reply.CompletionTokens, Estimated: reply.Estimated}
 	if content == "" {
 		result := OfflineAnswer(view, query, ret, started)
 		result.Fallback = "empty model reply"
-		return result
+		return result, nil
 	}
 	if strings.Contains(strings.ToUpper(content), "INSUFFICIENT EVIDENCE") {
 		result := abstain(ret, "llm", started, "")
 		result.Tokens = tokens
 		result.LatencyMs = elapsedMs(started)
-		return result
+		return result, nil
 	}
 	citations := []string{}
 	for _, match := range citationRe.FindAllStringSubmatch(content, -1) {
@@ -83,7 +89,7 @@ func llmAnswer(view *index.View, query string, ret retrieve.Result, client *llm.
 		result := OfflineAnswer(view, query, ret, started)
 		result.Fallback = "model reply had no valid chunk citation"
 		result.Tokens = tokens
-		return result
+		return result, nil
 	}
 	answerText := citationRe.ReplaceAllString(content, "")
 	answerText = spaceBeforePunctRe.ReplaceAllString(answerText, "$1")
@@ -113,5 +119,5 @@ func llmAnswer(view *index.View, query string, ret retrieve.Result, client *llm.
 		Answer: answerText, Abstained: false, Citations: citations, Paths: pathsUsed,
 		Mode: "llm", Model: reply.Model, Evidence: ret.Evidence, Retrieval: retrievalSummary(ret),
 		Tokens: tokens, LatencyMs: elapsedMs(started),
-	}
+	}, nil
 }

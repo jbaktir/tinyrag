@@ -2,6 +2,7 @@ package answer
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,7 +35,10 @@ func TestLLMAnswerValidatesCitations(t *testing.T) {
 	view := fixtureView(t)
 	query := "Which company employs the engineer who maintains Orbit?"
 	client := stubLLM(t, "Kestrel Labs employs the engineer who maintains Orbit [orbit#0000].")
-	result := Question(view, query, "llm", client, DefaultOptions())
+	result, err := Question(view, query, "llm", client, DefaultOptions())
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	if result.Mode != "llm" || result.Abstained {
 		t.Fatalf("result = mode %q abstained %v", result.Mode, result.Abstained)
 	}
@@ -53,7 +57,10 @@ func TestLLMAnswerFallsBackWithoutCitation(t *testing.T) {
 	view := fixtureView(t)
 	query := "Which company employs the engineer who maintains Orbit?"
 	client := stubLLM(t, "Kestrel Labs employs the engineer who maintains Orbit.")
-	result := Question(view, query, "llm", client, DefaultOptions())
+	result, err := Question(view, query, "llm", client, DefaultOptions())
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	if result.Mode == "llm" {
 		t.Errorf("uncited reply must not be a model answer: %+v", result)
 	}
@@ -68,8 +75,30 @@ func TestLLMAnswerFallsBackWithoutCitation(t *testing.T) {
 func TestLLMAnswerAbstainsOnInsufficientEvidence(t *testing.T) {
 	view := fixtureView(t)
 	query := "What is the capital of France?"
-	result := Question(view, query, "llm", stubLLM(t, "anything"), DefaultOptions())
+	result, err := Question(view, query, "llm", stubLLM(t, "anything"), DefaultOptions())
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	if !result.Abstained || result.Answer != AbstainText {
 		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestLLMAnswerFailsLoudOnUnauthorized(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	client := llm.New(server.URL, "stub-model")
+	view := fixtureView(t)
+	result, err := Question(view, "Which company employs the engineer who maintains Orbit?", "llm", client, DefaultOptions())
+	if err == nil {
+		t.Fatalf("expected unauthorized error, got result %+v", result)
+	}
+	if !errors.Is(err, llm.ErrUnauthorized) {
+		t.Fatalf("error = %v, want ErrUnauthorized", err)
+	}
+	if result.Answer != "" || result.Fallback != "" {
+		t.Fatalf("must not silently fall back to offline: %+v", result)
 	}
 }

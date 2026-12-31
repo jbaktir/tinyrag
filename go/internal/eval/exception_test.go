@@ -98,7 +98,10 @@ func TestExceptionFixtureExpansionBeatsKeywordOnly(t *testing.T) {
 				t.Errorf("%s: top lexical hit is already the gold chunk %s", item.ID, top)
 			}
 		}
-		result := answer.Question(view, item.Question, "offline", nil, answer.Options{Retrieve: opts, MaxTokens: 120})
+		result, err := answer.Question(view, item.Question, "offline", nil, answer.Options{Retrieve: opts, MaxTokens: 120})
+		if err != nil {
+			t.Fatalf("%s: answer: %v", item.ID, err)
+		}
 		found := false
 		for _, detail := range result.CitationDetails {
 			if strings.Contains(strings.Join(item.GoldChunks, " "), detail.ChunkID) && detail.RelationType != "" && detail.SourceChunk == top {

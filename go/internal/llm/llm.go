@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 
 // DefaultBaseURL is the local OpenAI-compatible endpoint.
 const DefaultBaseURL = "http://127.0.0.1:18020/v1"
+
+// ErrUnauthorized marks an HTTP 401 reply from the model endpoint. Callers must
+// report it instead of silently falling back to offline mode.
+var ErrUnauthorized = errors.New("model endpoint returned HTTP 401 unauthorized")
 
 // Stats counts model calls and tokens.
 type Stats struct {
@@ -41,11 +46,12 @@ type Reply struct {
 type Client struct {
 	BaseURL string
 	Model   string
+	APIKey  string
 	HTTP    *http.Client
 	Stats   Stats
 }
 
-// New returns a client for baseURL.
+// New returns a client for baseURL. It reads the bearer key from VLLM_API_KEY.
 func New(baseURL, model string) *Client {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = DefaultBaseURL
@@ -53,8 +59,22 @@ func New(baseURL, model string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Model:   model,
+		APIKey:  strings.TrimSpace(os.Getenv("VLLM_API_KEY")),
 		HTTP:    &http.Client{Timeout: 120 * time.Second},
 	}
+}
+
+func (c *Client) setAuth(request *http.Request) {
+	if c.APIKey != "" {
+		request.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+}
+
+func statusError(action string, status int) error {
+	if status == http.StatusUnauthorized {
+		return fmt.Errorf("%w: %s (check VLLM_API_KEY)", ErrUnauthorized, action)
+	}
+	return fmt.Errorf("%s returned HTTP %d", action, status)
 }
 
 type modelsResponse struct {
@@ -63,18 +83,30 @@ type modelsResponse struct {
 	} `json:"data"`
 }
 
-// Available reports whether the endpoint answers /models.
-func (c *Client) Available() bool {
+// Check probes /models with the bearer key. It returns ErrUnauthorized on 401.
+func (c *Client) Check() error {
 	request, err := http.NewRequest(http.MethodGet, c.BaseURL+"/models", nil)
 	if err != nil {
-		return false
+		return err
 	}
+	c.setAuth(request)
 	response, err := c.HTTP.Do(request)
 	if err != nil {
-		return false
+		return err
 	}
 	defer response.Body.Close()
-	return response.StatusCode >= 200 && response.StatusCode < 300
+	if response.StatusCode == http.StatusUnauthorized {
+		return statusError("model list", response.StatusCode)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("model list returned HTTP %d", response.StatusCode)
+	}
+	return nil
+}
+
+// Available reports whether the endpoint answers /models.
+func (c *Client) Available() bool {
+	return c.Check() == nil
 }
 
 // ResolveModel picks the configured model or the first listed model.
@@ -82,13 +114,18 @@ func (c *Client) ResolveModel() (string, error) {
 	if c.Model != "" {
 		return c.Model, nil
 	}
-	response, err := c.HTTP.Get(c.BaseURL + "/models")
+	request, err := http.NewRequest(http.MethodGet, c.BaseURL+"/models", nil)
+	if err != nil {
+		return "", err
+	}
+	c.setAuth(request)
+	response, err := c.HTTP.Do(request)
 	if err != nil {
 		return "", err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", fmt.Errorf("model list returned HTTP %d", response.StatusCode)
+		return "", statusError("model list", response.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
@@ -156,6 +193,7 @@ func (c *Client) Chat(system, user string, maxTokens int) (Reply, error) {
 		return Reply{}, err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	c.setAuth(request)
 	response, err := c.HTTP.Do(request)
 	if err != nil {
 		return Reply{}, err
@@ -166,7 +204,7 @@ func (c *Client) Chat(system, user string, maxTokens int) (Reply, error) {
 		return Reply{}, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Reply{}, fmt.Errorf("chat returned HTTP %d", response.StatusCode)
+		return Reply{}, statusError("chat", response.StatusCode)
 	}
 	var parsed chatResponse
 	if err := json.Unmarshal(payload, &parsed); err != nil {

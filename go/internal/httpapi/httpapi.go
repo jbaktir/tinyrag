@@ -80,7 +80,10 @@ func AskPayload(view *index.View, cfg Config, body []byte, useGraphDefault bool)
 	if mode == "" {
 		mode = "offline"
 	}
-	result := answer.Question(view, question, mode, cfg.Client, opts)
+	result, err := answer.Question(view, question, mode, cfg.Client, opts)
+	if err != nil {
+		return http.StatusBadGateway, jsonBytes(errorBody{Error: err.Error()})
+	}
 	return http.StatusOK, jsonBytes(result)
 }
 

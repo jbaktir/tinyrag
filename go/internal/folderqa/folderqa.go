@@ -90,7 +90,10 @@ func Run(opts Options) (answer.Result, error) {
 	if maxTokens == 0 {
 		maxTokens = 120
 	}
-	result := answer.Question(view, opts.Question, mode, opts.Client, answer.Options{Retrieve: retrieval, MaxTokens: maxTokens})
+	result, err := answer.Question(view, opts.Question, mode, opts.Client, answer.Options{Retrieve: retrieval, MaxTokens: maxTokens})
+	if err != nil {
+		return answer.Result{}, err
+	}
 	// Evidence strings point into the mapped index. Copy the result into owned
 	// memory before the deferred view.Close and temp folder cleanup run.
 	raw, err := json.Marshal(result)

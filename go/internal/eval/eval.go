@@ -245,7 +245,10 @@ func RunEval(view *index.View, goldPath, mode string, client *llm.Client, opts r
 	}
 	rows := []Row{}
 	for _, item := range items {
-		result := answer.Question(view, item.Question, mode, client, answer.Options{Retrieve: opts, MaxTokens: maxTokens})
+		result, err := answer.Question(view, item.Question, mode, client, answer.Options{Retrieve: opts, MaxTokens: maxTokens})
+		if err != nil {
+			return EvalReport{}, err
+		}
 		rows = append(rows, ScoreAnswer(item, result))
 	}
 	label := "graph+lexical"

@@ -3,6 +3,7 @@
 package summarize
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -196,6 +197,9 @@ func SummarizeStore(store *graph.Store, mode string, client *llm.Client, maxToke
 		if mode == "llm" && client != nil {
 			llmText, reply, err := llmSummary(store, cid, memberIDs, client, maxTokens)
 			if err != nil {
+				if errors.Is(err, llm.ErrUnauthorized) {
+					return Report{}, err
+				}
 				report.Fallbacks++
 				report.FallbackReasons = append(report.FallbackReasons, fmt.Sprintf("community %s: %s", cid, err))
 			} else {

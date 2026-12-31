@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jbaktir/tinyrag/internal/textutil"
 )
@@ -175,38 +177,94 @@ func GuessType(name string) string {
 	return "entity"
 }
 
+type wordSpan struct {
+	text  string
+	start int
+	end   int
+}
+
+func splitWordSpans(raw string) []wordSpan {
+	out := []wordSpan{}
+	i := 0
+	for i < len(raw) {
+		for i < len(raw) {
+			r, size := utf8.DecodeRuneInString(raw[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if i >= len(raw) {
+			break
+		}
+		start := i
+		for i < len(raw) {
+			r, size := utf8.DecodeRuneInString(raw[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		out = append(out, wordSpan{text: raw[start:i], start: start, end: i})
+	}
+	return out
+}
+
+// cleanCandidateSpan returns the cleaned entity name and its exact byte span
+// in raw. It never lowercases the source text, because Unicode lowercasing can
+// change byte length (for example U+0130 and U+2126).
+func cleanCandidateSpan(raw string) (string, int, int, bool) {
+	cleaned := cleanCandidate(raw)
+	if cleaned == "" {
+		return "", 0, 0, false
+	}
+	words := splitWordSpans(raw)
+	lo, hi := 0, len(words)
+	for lo < hi && capStopwords[strings.ToLower(words[lo].text)] && !isLowerWord(words[lo].text) {
+		lo++
+	}
+	for lo < hi && capStopwords[strings.ToLower(words[hi-1].text)] {
+		hi--
+	}
+	if lo >= hi {
+		return "", 0, 0, false
+	}
+	start := words[lo].start
+	end := words[hi-1].end
+	for start < end {
+		r, size := utf8.DecodeRuneInString(raw[start:end])
+		if !strings.ContainsRune(" -'", r) {
+			break
+		}
+		start += size
+	}
+	for end > start {
+		r, size := utf8.DecodeLastRuneInString(raw[start:end])
+		if !strings.ContainsRune(" -'", r) {
+			break
+		}
+		end -= size
+	}
+	if start >= end {
+		return "", 0, 0, false
+	}
+	return cleaned, start, end, true
+}
+
 // ExtractEntitiesFromText returns (name, start, end) mentions in text order.
+// All offsets are byte offsets in the original text.
 func ExtractEntitiesFromText(text string) []mention {
 	found := []mention{}
 	seen := map[string]bool{}
-	lowerText := strings.ToLower(text)
 	for _, loc := range capRe.FindAllStringSubmatchIndex(text, -1) {
 		raw := text[loc[2]:loc[3]]
-		cleaned := cleanCandidate(raw)
-		if cleaned == "" {
+		cleaned, relStart, relEnd, ok := cleanCandidateSpan(raw)
+		if !ok {
 			continue
 		}
-		start := loc[2]
-		end := loc[3]
-		lowerCleaned := strings.ToLower(cleaned)
-		if strings.HasPrefix(lowerText[start:], lowerCleaned) {
-			end = start + len(cleaned)
-		} else {
-			limit := loc[3] + 1
-			if limit > len(lowerText) {
-				limit = len(lowerText)
-			}
-			if start > limit {
-				continue
-			}
-			pos := strings.Index(lowerText[start:limit], lowerCleaned)
-			if pos < 0 {
-				continue
-			}
-			start = start + pos
-			end = start + len(cleaned)
-		}
-		key := lowerCleaned + "|" + itoa(start) + "|" + itoa(end)
+		start := loc[2] + relStart
+		end := loc[2] + relEnd
+		key := strings.ToLower(cleaned) + "|" + itoa(start) + "|" + itoa(end)
 		if seen[key] {
 			continue
 		}
@@ -245,26 +303,40 @@ func isLetterByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func findPhraseCI(textLower, phraseLower string) []int {
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + 'a' - 'A'
+	}
+	return b
+}
+
+// findPhraseCI finds ASCII phrases in text and returns byte offsets in text.
+// It compares bytes in place so offsets stay valid on the original string even
+// when Unicode case folding would change byte length.
+func findPhraseCI(text, phraseLower string) []int {
 	starts := []int{}
-	from := 0
-	for {
-		idx := strings.Index(textLower[from:], phraseLower)
-		if idx < 0 {
-			return starts
+	if phraseLower == "" {
+		return starts
+	}
+	for start := 0; start+len(phraseLower) <= len(text); start++ {
+		match := true
+		for k := 0; k < len(phraseLower); k++ {
+			if asciiLowerByte(text[start+k]) != phraseLower[k] {
+				match = false
+				break
+			}
 		}
-		start := from + idx
+		if !match {
+			continue
+		}
 		end := start + len(phraseLower)
-		beforeOK := start == 0 || !isLetterByte(textLower[start-1])
-		afterOK := end == len(textLower) || !isLetterByte(textLower[end])
+		beforeOK := start == 0 || !isLetterByte(text[start-1])
+		afterOK := end == len(text) || !isLetterByte(text[end])
 		if beforeOK && afterOK {
 			starts = append(starts, start)
 		}
-		from = start + 1
-		if from >= len(textLower) {
-			return starts
-		}
 	}
+	return starts
 }
 
 type cueHit struct {
@@ -287,11 +359,10 @@ func splitClauses(sentence string) []string {
 }
 
 func findCues(clause string) []cueHit {
-	lower := strings.ToLower(clause)
 	cues := []cueHit{}
 	for _, cue := range cueOrder {
 		phraseLower := strings.ToLower(cue.Phrase)
-		for _, start := range findPhraseCI(lower, phraseLower) {
+		for _, start := range findPhraseCI(clause, phraseLower) {
 			cues = append(cues, cueHit{start, start + len(phraseLower), cue.Rel, cue.Passive, cue.Phrase})
 		}
 	}

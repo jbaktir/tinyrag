@@ -36,7 +36,10 @@ func fixtureView(t *testing.T) *index.View {
 
 func TestOfflineAnswerCitesChunksAndPaths(t *testing.T) {
 	view := fixtureView(t)
-	result := Question(view, "Which company employs the engineer who maintains Orbit?", "offline", nil, DefaultOptions())
+	result, err := Question(view, "Which company employs the engineer who maintains Orbit?", "offline", nil, DefaultOptions())
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	if result.Abstained {
 		t.Fatalf("unexpected abstain: %+v", result)
 	}
@@ -67,7 +70,10 @@ func TestOfflineAnswerCitesChunksAndPaths(t *testing.T) {
 
 func TestOfflineAnswerAbstainsWithoutEvidence(t *testing.T) {
 	view := fixtureView(t)
-	result := Question(view, "What is the capital of France?", "offline", nil, DefaultOptions())
+	result, err := Question(view, "What is the capital of France?", "offline", nil, DefaultOptions())
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	if !result.Abstained {
 		t.Fatalf("expected abstain, got %q", result.Answer)
 	}
@@ -83,7 +89,10 @@ func TestNoGraphAnswerCannotCiteTwoHops(t *testing.T) {
 	view := fixtureView(t)
 	opts := DefaultOptions()
 	opts.Retrieve.UseGraph = false
-	result := Question(view, "Which company employs the engineer who maintains Orbit?", "offline", nil, opts)
+	result, err := Question(view, "Which company employs the engineer who maintains Orbit?", "offline", nil, opts)
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
 	if !result.Abstained && len(result.Citations) >= 2 {
 		t.Errorf("no-graph should not cite two gold chunks: %v", result.Citations)
 	}

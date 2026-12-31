@@ -59,7 +59,7 @@ func BenchmarkAsk(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = Question(view, benchQuestions[i%len(benchQuestions)], "offline", nil, opts)
+		_, _ = Question(view, benchQuestions[i%len(benchQuestions)], "offline", nil, opts)
 	}
 }
 
@@ -70,6 +70,6 @@ func BenchmarkAskNoGraph(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = Question(view, benchQuestions[i%len(benchQuestions)], "offline", nil, opts)
+		_, _ = Question(view, benchQuestions[i%len(benchQuestions)], "offline", nil, opts)
 	}
 }
