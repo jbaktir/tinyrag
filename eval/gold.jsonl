@@ -1,0 +1,18 @@
+{"id": "q01", "type": "single-hop", "question": "Who maintains Orbit?", "answer_contains": ["Tessa Ward"], "gold_chunks": ["orbit#0000"]}
+{"id": "q02", "type": "single-hop", "question": "Which queue does Helios use for job scheduling?", "answer_contains": ["Orbit"], "gold_chunks": ["helios_overview#0000"]}
+{"id": "q03", "type": "single-hop", "question": "Which company built Helios?", "answer_contains": ["Kestrel Labs"], "gold_chunks": ["helios_overview#0000"]}
+{"id": "q04", "type": "single-hop", "question": "Which region does Orbit run in?", "answer_contains": ["Harbor"], "gold_chunks": ["orbit#0001"]}
+{"id": "q05", "type": "single-hop", "question": "Which service does Helios depend on for access control?", "answer_contains": ["Sable"], "gold_chunks": ["helios_overview#0000"]}
+{"id": "q06", "type": "single-hop", "question": "Who maintains Sable?", "answer_contains": ["Priya Nair"], "gold_chunks": ["sable#0000"]}
+{"id": "q07", "type": "single-hop", "question": "Which region does Mira run in?", "answer_contains": ["Harbor"], "gold_chunks": ["mira#0000"]}
+{"id": "q08", "type": "single-hop", "question": "Which tool is the command line tool for Helios?", "answer_contains": ["Piper"], "gold_chunks": ["helios_overview#0001"]}
+{"id": "q09", "type": "single-hop", "question": "Where does Helios store job state?", "answer_contains": ["Mira"], "gold_chunks": ["helios_overview#0000"]}
+{"id": "q10", "type": "single-hop", "question": "Which search system does Mira use?", "answer_contains": ["Onyx"], "gold_chunks": ["mira#0000"]}
+{"id": "q11", "type": "single-hop", "question": "Who wrote the Orbit retry design?", "answer_contains": ["Tessa Ward"], "gold_chunks": ["orbit#0001"]}
+{"id": "q12", "type": "single-hop", "question": "Which system indexes Mira records?", "answer_contains": ["Onyx"], "gold_chunks": ["mira#0001"]}
+{"id": "q13", "type": "multi-hop", "question": "Which company employs the engineer who maintains Orbit?", "answer_contains": ["employs", "Kestrel Labs"], "gold_chunks": ["orbit#0000", "people#0000"]}
+{"id": "q14", "type": "multi-hop", "question": "Which service does the queue that Helios uses for job scheduling depend on?", "answer_contains": ["Sable"], "gold_chunks": ["helios_overview#0000", "orbit#0000"]}
+{"id": "q15", "type": "multi-hop", "question": "Which dashboard shows the queue depth of the service maintained by Tessa Ward?", "answer_contains": ["Beacon"], "gold_chunks": ["orbit#0000", "orbit#0001"]}
+{"id": "q16", "type": "multi-hop", "question": "Which engineer leads the team behind the platform built by Kestrel Labs?", "answer_contains": ["Tessa Ward"], "gold_chunks": ["helios_overview#0000", "helios_overview#0001"]}
+{"id": "q17", "type": "multi-hop", "question": "Which office does the engineer who maintains Orbit work from?", "answer_contains": ["Harbor"], "gold_chunks": ["orbit#0000", "people#0001"]}
+{"id": "q18", "type": "multi-hop", "question": "Which cluster does the access control service that Helios depends on run on?", "answer_contains": ["Okafor"], "gold_chunks": ["helios_overview#0000", "sable#0000"]}

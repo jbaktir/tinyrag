@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+data/store.json
+data/eval-report.json
+data/exports/
+data/llm-run.json
