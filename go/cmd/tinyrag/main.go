@@ -1,0 +1,569 @@
+// Command tinyrag is the build and query CLI: ingest, build, summarize, ask,
+// eval, export and bench. Query commands read the mapped binary index.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/jbaktir/tinyrag/internal/answer"
+	"github.com/jbaktir/tinyrag/internal/community"
+	"github.com/jbaktir/tinyrag/internal/eval"
+	"github.com/jbaktir/tinyrag/internal/export"
+	"github.com/jbaktir/tinyrag/internal/graph"
+	"github.com/jbaktir/tinyrag/internal/index"
+	"github.com/jbaktir/tinyrag/internal/llm"
+	"github.com/jbaktir/tinyrag/internal/pipeline"
+	"github.com/jbaktir/tinyrag/internal/retrieve"
+	"github.com/jbaktir/tinyrag/internal/summarize"
+)
+
+// Version is the v0.2 Go runtime version.
+const Version = "0.2.0"
+
+const (
+	defaultStore   = "data/store.json"
+	defaultIndex   = "data/graph.idx"
+	defaultCorpus  = "corpus"
+	defaultGold    = "eval/gold.jsonl"
+	defaultExports = "data/exports"
+)
+
+type commonFlags struct {
+	mode    string
+	baseURL string
+	model   string
+	jsonOut bool
+}
+
+func addCommon(fs *flag.FlagSet) *commonFlags {
+	common := &commonFlags{}
+	fs.StringVar(&common.mode, "mode", "", "offline (default), llm, or auto")
+	fs.StringVar(&common.baseURL, "base-url", "", "OpenAI-compatible base URL")
+	fs.StringVar(&common.model, "model", "", "model name")
+	fs.BoolVar(&common.jsonOut, "json", false, "print machine-readable JSON")
+	return common
+}
+
+func prepareMode(mode, baseURL, model string) (string, *llm.Client, string) {
+	requested := strings.ToLower(strings.TrimSpace(mode))
+	if requested == "" {
+		requested = strings.ToLower(strings.TrimSpace(os.Getenv("TINYRAG_MODE")))
+	}
+	if requested == "" {
+		requested = "offline"
+	}
+	if requested == "offline" || requested == "none" || requested == "fake" {
+		return "offline", nil, "offline mode (no model calls)"
+	}
+	url := baseURL
+	if url == "" {
+		url = os.Getenv("TINYRAG_BASE_URL")
+	}
+	if url == "" {
+		url = llm.DefaultBaseURL
+	}
+	client := llm.New(url, model)
+	if client.Available() {
+		modelName, err := client.ResolveModel()
+		if err != nil {
+			return "offline", nil, "fallback to offline: " + err.Error()
+		}
+		return "llm", client, fmt.Sprintf("using model %s at %s", modelName, client.BaseURL)
+	}
+	return "offline", nil, "fallback to offline: no model answers at " + client.BaseURL + "/models"
+}
+
+// parseArgs lets flags appear before or after positional arguments. Go's flag
+// package stops at the first positional, so reorder them here.
+func parseArgs(fs *flag.FlagSet, args []string) []string {
+	positional := []string{}
+	flags := []string{}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			if strings.Contains(name, "=") {
+				continue
+			}
+			defined := fs.Lookup(name)
+			if defined == nil {
+				continue
+			}
+			if boolFlag, ok := defined.Value.(interface{ IsBoolFlag() bool }); ok && boolFlag.IsBoolFlag() {
+				continue
+			}
+			if i+1 < len(args) {
+				flags = append(flags, args[i+1])
+				i++
+			}
+		} else {
+			positional = append(positional, arg)
+		}
+	}
+	_ = fs.Parse(append(flags, positional...))
+	return fs.Args()
+}
+
+func printJSON(value any) {
+	raw, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "json error:", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(raw))
+}
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func openIndexOrFail(path string) *index.View {
+	view, err := index.Open(path)
+	if err != nil {
+		fail("cannot open index %s: %v (run 'tinyrag build' first)", path, err)
+	}
+	return view
+}
+
+func loadStoreOrFail(path string) *graph.Store {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		fail("store not found: %s (run 'tinyrag ingest' first)", path)
+	}
+	store, err := graph.LoadStore(path)
+	if err != nil {
+		fail("%v", err)
+	}
+	if len(store.Documents) == 0 {
+		fail("store is empty: %s (run 'tinyrag ingest' first)", path)
+	}
+	return store
+}
+
+func cmdIngest(args []string) {
+	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
+	storePath := fs.String("store", defaultStore, "store JSON path")
+	maxChars := fs.Int("max-chars", 480, "max characters per chunk")
+	overlap := fs.Int("overlap", 80, "overlap characters between chunks")
+	seed := fs.Int64("seed", 42, "store seed")
+	maxExtract := fs.Int("max-extract-tokens", 260, "max tokens for an LLM extraction reply")
+	common := addCommon(fs)
+	positional := parseArgs(fs, args)
+	corpusDir := defaultCorpus
+	if len(positional) > 0 {
+		corpusDir = positional[0]
+	}
+	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	if !common.jsonOut {
+		fmt.Printf("mode: %s (%s)\n", mode, note)
+	}
+	report, err := pipeline.IngestCorpus(corpusDir, *storePath, pipeline.Options{
+		Mode: mode, Client: client, MaxChars: *maxChars, OverlapChars: *overlap,
+		Seed: *seed, MaxExtractTokens: *maxExtract,
+	})
+	if err != nil {
+		fail("error: %v", err)
+	}
+	if common.jsonOut {
+		printJSON(report)
+		return
+	}
+	fmt.Printf("extractor: %s\n", report.Extractor)
+	fmt.Printf("added: %s\n", listOrNone(report.Added))
+	fmt.Printf("updated: %s\n", listOrNone(report.Updated))
+	fmt.Printf("skipped (unchanged): %s\n", listOrNone(report.Skipped))
+	fmt.Printf("removed: %s\n", listOrNone(report.Removed))
+	if report.Fallbacks > 0 {
+		reasons := report.FallbackReasons
+		if len(reasons) > 3 {
+			reasons = reasons[:3]
+		}
+		fmt.Printf("extraction fallbacks: %d (%s)\n", report.Fallbacks, strings.Join(reasons, "; "))
+	}
+	fmt.Printf("store: %d documents, %d chunks, %d nodes, %d edges\n",
+		report.Stats.Documents, report.Stats.Chunks, report.Stats.Nodes, report.Stats.Edges)
+	fmt.Printf("tokens: prompt=%d completion=%d calls=%d estimated=%t\n",
+		report.Tokens.Prompt, report.Tokens.Completion, report.Tokens.Calls, report.Tokens.Estimated)
+	fmt.Printf("latency: %.1f ms\n", report.LatencyMs)
+}
+
+func listOrNone(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
+}
+
+func cmdBuild(args []string) {
+	fs := flag.NewFlagSet("build", flag.ExitOnError)
+	storePath := fs.String("store", defaultStore, "store JSON path")
+	indexPath := fs.String("index", defaultIndex, "binary index output path")
+	seed := fs.Int64("seed", -1, "Louvain seed (default: store seed)")
+	resolution := fs.Float64("resolution", 1.0, "Louvain resolution")
+	exportFormat := fs.String("export", "none", "none, cypher or all")
+	outDir := fs.String("out-dir", defaultExports, "export folder")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	store := loadStoreOrFail(*storePath)
+	var seedPtr *int64
+	if *seed >= 0 {
+		seedPtr = seed
+	}
+	info := community.DetectCommunities(store, seedPtr, *resolution)
+	if err := store.Save(*storePath); err != nil {
+		fail("cannot save store: %v", err)
+	}
+	header, size, err := index.BuildIndex(store, *indexPath)
+	if err != nil {
+		fail("cannot build index: %v", err)
+	}
+	var exportPath string
+	if *exportFormat != "" && *exportFormat != "none" {
+		path, err := export.ExportCypher(store, *outDir)
+		if err != nil {
+			fail("export failed: %v", err)
+		}
+		exportPath = path
+	}
+	if common.jsonOut {
+		printJSON(map[string]any{
+			"build": info, "index": map[string]any{"path": *indexPath, "bytes": size, "nodes": header.NodeCount, "edges": header.EdgeCount, "chunks": header.ChunkCount}, "export": exportPath,
+		})
+		return
+	}
+	fmt.Printf("communities: %d (louvain, seed=%d, resolution=%.2f, modularity=%.4f, levels=%d)\n",
+		info.Communities, info.Seed, info.Resolution, info.Modularity, info.Levels)
+	cids := make([]int, 0, len(info.Sizes))
+	for cid := range info.Sizes {
+		value, _ := strconv.Atoi(cid)
+		cids = append(cids, value)
+	}
+	sort.Ints(cids)
+	parts := []string{}
+	for _, cid := range cids {
+		parts = append(parts, fmt.Sprintf("%d:%d", cid, info.Sizes[strconv.Itoa(cid)]))
+	}
+	fmt.Printf("sizes: %s\n", strings.Join(parts, ", "))
+	fmt.Printf("index: %s (%d nodes, %d edges, %d chunks, %d bytes)\n", *indexPath, header.NodeCount, header.EdgeCount, header.ChunkCount, size)
+	if exportPath != "" {
+		fmt.Printf("exports written: %s\n", exportPath)
+	}
+}
+
+func cmdIndex(args []string) {
+	fs := flag.NewFlagSet("index", flag.ExitOnError)
+	storePath := fs.String("store", defaultStore, "store JSON path")
+	outPath := fs.String("out", defaultIndex, "binary index output path")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	store := loadStoreOrFail(*storePath)
+	header, size, err := index.BuildIndex(store, *outPath)
+	if err != nil {
+		fail("cannot build index: %v", err)
+	}
+	if common.jsonOut {
+		printJSON(map[string]any{"path": *outPath, "bytes": size, "nodes": header.NodeCount, "edges": header.EdgeCount, "chunks": header.ChunkCount, "terms": header.TermCount})
+		return
+	}
+	fmt.Printf("index: %s (%d nodes, %d edges, %d chunks, %d terms, %d bytes)\n", *outPath, header.NodeCount, header.EdgeCount, header.ChunkCount, header.TermCount, size)
+}
+
+func cmdSummarize(args []string) {
+	fs := flag.NewFlagSet("summarize", flag.ExitOnError)
+	storePath := fs.String("store", defaultStore, "store JSON path")
+	maxTokens := fs.Int("max-tokens", 110, "max tokens per LLM summary")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	store := loadStoreOrFail(*storePath)
+	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	if !common.jsonOut {
+		fmt.Printf("mode: %s (%s)\n", mode, note)
+	}
+	report, err := summarize.SummarizeStore(store, mode, client, *maxTokens)
+	if err != nil {
+		fail("error: %v", err)
+	}
+	if err := store.Save(*storePath); err != nil {
+		fail("cannot save store: %v", err)
+	}
+	if common.jsonOut {
+		printJSON(map[string]any{"report": report, "summaries": store.Summaries})
+		return
+	}
+	cids := make([]int, 0, len(store.Summaries))
+	for cid := range store.Summaries {
+		value, _ := strconv.Atoi(cid)
+		cids = append(cids, value)
+	}
+	sort.Ints(cids)
+	for _, cid := range cids {
+		summary := store.Summaries[strconv.Itoa(cid)]
+		fmt.Printf("community %d [%s]: %s\n", cid, summary.Method, summary.Text)
+	}
+	fmt.Printf("communities: %d, method: %s, llm_calls: %d, fallbacks: %d\n", report.Communities, report.Method, report.LLMCalls, report.Fallbacks)
+	fmt.Printf("tokens: prompt=%d completion=%d calls=%d estimated=%t\n", report.PromptTokens, report.CompletionTokens, report.LLMCalls, report.EstimatedTokens)
+	fmt.Printf("latency: %.1f ms\n", report.LatencyMs)
+}
+
+func printAnswer(result answer.Result, query string) {
+	fmt.Printf("Q: %s\n", query)
+	fmt.Printf("Answer: %s\n", result.Answer)
+	fmt.Printf("Citations: %s\n", listOrNone(result.Citations))
+	if len(result.Paths) > 0 {
+		fmt.Println("Graph paths:")
+		for _, path := range result.Paths {
+			fmt.Printf("  - %s\n", path)
+		}
+	}
+	if len(result.Retrieval.Seeds) > 0 {
+		fmt.Printf("Seed entities: %s\n", strings.Join(result.Retrieval.Seeds, ", "))
+	}
+	fmt.Println("Evidence chunks:")
+	for _, item := range result.Evidence {
+		text := strings.ReplaceAll(item.Text, "\n", " ")
+		if len(text) > 140 {
+			text = strings.TrimRight(text[:140], " ") + " ..."
+		}
+		fmt.Printf("  [%s] %s (score %.3f) %s\n", item.ChunkID, strings.Join(item.Sources, ","), item.Score, text)
+	}
+	if result.Fallback != "" {
+		fmt.Printf("fallback: %s\n", result.Fallback)
+	}
+	fmt.Printf("answer mode: %s | tokens: prompt=%d completion=%d | latency: %.1f ms\n",
+		result.Mode, result.Tokens.Prompt, result.Tokens.Completion, result.LatencyMs)
+}
+
+func cmdAsk(args []string) {
+	fs := flag.NewFlagSet("ask", flag.ExitOnError)
+	indexPath := fs.String("index", defaultIndex, "binary index path")
+	noGraph := fs.Bool("no-graph", false, "lexical-only baseline (no graph traversal)")
+	kChunks := fs.Int("k-chunks", 4, "lexical search hits")
+	maxChunks := fs.Int("chunks", 4, "max evidence chunks")
+	hops := fs.Int("hops", 2, "max graph traversal hops")
+	maxTokens := fs.Int("max-tokens", 120, "max tokens for an LLM answer")
+	common := addCommon(fs)
+	positional := parseArgs(fs, args)
+	if len(positional) == 0 {
+		fail("usage: tinyrag ask \"question\" [flags]")
+	}
+	question := positional[0]
+	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	if !common.jsonOut {
+		fmt.Printf("mode: %s (%s)\n", mode, note)
+	}
+	view := openIndexOrFail(*indexPath)
+	defer view.Close()
+	opts := answer.DefaultOptions()
+	opts.Retrieve = retrieve.Options{KChunks: *kChunks, Hops: *hops, MaxChunks: *maxChunks, MaxPaths: 8, UseGraph: !*noGraph}
+	opts.MaxTokens = *maxTokens
+	result := answer.Question(view, question, mode, client, opts)
+	if common.jsonOut {
+		printJSON(result)
+		return
+	}
+	printAnswer(result, question)
+}
+
+func cmdEval(args []string) {
+	fs := flag.NewFlagSet("eval", flag.ExitOnError)
+	indexPath := fs.String("index", defaultIndex, "binary index path")
+	goldPath := fs.String("gold", defaultGold, "gold QA jsonl")
+	kChunks := fs.Int("k-chunks", 4, "lexical search hits")
+	maxChunks := fs.Int("chunks", 4, "max evidence chunks")
+	hops := fs.Int("hops", 2, "max graph traversal hops")
+	maxTokens := fs.Int("max-tokens", 120, "max tokens for an LLM answer")
+	outPath := fs.String("out", "", "write the full JSON report here")
+	verbose := fs.Bool("verbose", false, "print every answer with citations")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	if _, err := os.Stat(*goldPath); err != nil {
+		fail("gold file not found: %s", *goldPath)
+	}
+	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	view := openIndexOrFail(*indexPath)
+	defer view.Close()
+	opts := retrieve.Options{KChunks: *kChunks, Hops: *hops, MaxChunks: *maxChunks, MaxPaths: 8, UseGraph: true}
+	report, err := eval.RunComparison(view, *goldPath, mode, client, opts, *maxTokens)
+	if err != nil {
+		fail("error: %v", err)
+	}
+	if *outPath != "" {
+		raw, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			fail("json error: %v", err)
+		}
+		if dir := filepath.Dir(*outPath); dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fail("cannot create output folder: %v", err)
+			}
+		}
+		if err := os.WriteFile(*outPath, append(raw, '\n'), 0o644); err != nil {
+			fail("cannot write report: %v", err)
+		}
+	}
+	if common.jsonOut {
+		printJSON(report)
+		return
+	}
+	fmt.Printf("mode: %s (%s)\n", mode, note)
+	fmt.Printf("gold: %s (%d questions), k_chunks=%d, hops=%d, max_chunks=%d\n", *goldPath, report.Graph.Aggregate.N, *kChunks, *hops, *maxChunks)
+	printAggregate(report.Graph.Label, report.Graph.Aggregate)
+	printAggregate(report.NoGraph.Label, report.NoGraph.Aggregate)
+	for _, part := range []eval.EvalReport{report.Graph, report.NoGraph} {
+		for _, row := range part.Rows {
+			mark := "MISS"
+			if row.Correct {
+				mark = "ok  "
+			}
+			fmt.Printf("  %s %s [%s] %s\n", mark, part.Label, row.ID, row.Question)
+		}
+	}
+	if *verbose {
+		for _, part := range []eval.EvalReport{report.Graph, report.NoGraph} {
+			for _, row := range part.Rows {
+				fmt.Printf("--- %s %s\n    answer: %s\n    cited: %s | gold: %s\n", part.Label, row.ID, row.Answer, listOrNone(row.Citations), listOrNone(row.GoldChunks))
+			}
+		}
+	}
+	if mode == "llm" && client != nil {
+		fmt.Printf("llm totals: calls=%d prompt_tokens=%d completion_tokens=%d\n", client.Stats.Calls, client.Stats.PromptTokens, client.Stats.CompletionTokens)
+	}
+	fmt.Printf("mean latency: graph=%.1f ms no-graph=%.1f ms\n", report.Graph.Aggregate.MeanLatencyMs, report.NoGraph.Aggregate.MeanLatencyMs)
+	if *outPath != "" {
+		fmt.Printf("report written: %s\n", *outPath)
+	}
+}
+
+func printAggregate(label string, agg eval.Aggregate) {
+	fmt.Printf("%-22s accuracy=%.2f  exact_evidence=%.2f  contains_answer=%.2f  recall=%.2f  abstain=%.2f\n",
+		label, agg.Accuracy, agg.ExactEvidenceRate, agg.ContainsAnswerRate, agg.MeanEvidenceRecall, agg.AbstainRate)
+}
+
+func cmdExport(args []string) {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	storePath := fs.String("store", defaultStore, "store JSON path")
+	outDir := fs.String("out-dir", defaultExports, "export folder")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	store := loadStoreOrFail(*storePath)
+	path, err := export.ExportCypher(store, *outDir)
+	if err != nil {
+		fail("export failed: %v", err)
+	}
+	if common.jsonOut {
+		printJSON(map[string]any{"written": []string{path}})
+		return
+	}
+	fmt.Printf("exports written: %s\n", path)
+}
+
+func cmdBench(args []string) {
+	fs := flag.NewFlagSet("bench", flag.ExitOnError)
+	indexPath := fs.String("index", defaultIndex, "binary index path")
+	goldPath := fs.String("gold", defaultGold, "gold QA jsonl for the question mix")
+	iterations := fs.Int("iterations", 500, "repetitions per mode")
+	outPath := fs.String("out", "", "write the JSON report here")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	view := openIndexOrFail(*indexPath)
+	defer view.Close()
+	items, err := eval.LoadGold(*goldPath)
+	if err != nil {
+		fail("error: %v", err)
+	}
+	questions := make([]string, len(items))
+	for i, item := range items {
+		questions[i] = item.Question
+	}
+	opts := retrieve.DefaultOptions()
+	measure := func(useGraph bool) map[string]any {
+		local := opts
+		local.UseGraph = useGraph
+		for _, question := range questions {
+			_ = answer.Question(view, question, "offline", nil, answer.Options{Retrieve: local, MaxTokens: 120})
+		}
+		latencies := make([]float64, 0, *iterations)
+		for i := 0; i < *iterations; i++ {
+			question := questions[i%len(questions)]
+			result := answer.Question(view, question, "offline", nil, answer.Options{Retrieve: local, MaxTokens: 120})
+			latencies = append(latencies, result.LatencyMs)
+		}
+		sorted := append([]float64{}, latencies...)
+		sort.Float64s(sorted)
+		sum := 0.0
+		for _, value := range sorted {
+			sum += value
+		}
+		return map[string]any{
+			"iterations": len(sorted), "min_ms": sorted[0], "p50_ms": sorted[len(sorted)/2],
+			"p95_ms": sorted[(len(sorted)*95)/100], "max_ms": sorted[len(sorted)-1],
+			"mean_ms": sum / float64(len(sorted)),
+		}
+	}
+	report := map[string]any{
+		"index": *indexPath, "index_bytes": view.Size(),
+		"graph": measure(true), "no_graph": measure(false),
+	}
+	if *outPath != "" {
+		raw, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			fail("json error: %v", err)
+		}
+		if err := os.WriteFile(*outPath, append(raw, '\n'), 0o644); err != nil {
+			fail("cannot write report: %v", err)
+		}
+	}
+	if common.jsonOut {
+		printJSON(report)
+		return
+	}
+	printJSON(report)
+}
+
+func cmdVersion(args []string) {
+	fmt.Printf("tinyrag %s (go runtime)\n", Version)
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `usage: tinyrag <command> [flags]
+commands: ingest, build, index, summarize, ask, eval, export, bench, version`)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "ingest":
+		cmdIngest(os.Args[2:])
+	case "build":
+		cmdBuild(os.Args[2:])
+	case "index":
+		cmdIndex(os.Args[2:])
+	case "summarize":
+		cmdSummarize(os.Args[2:])
+	case "ask":
+		cmdAsk(os.Args[2:])
+	case "eval":
+		cmdEval(os.Args[2:])
+	case "export":
+		cmdExport(os.Args[2:])
+	case "bench":
+		cmdBench(os.Args[2:])
+	case "version", "--version":
+		cmdVersion(os.Args[2:])
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
