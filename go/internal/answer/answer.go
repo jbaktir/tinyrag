@@ -26,10 +26,11 @@ type Tokens struct {
 
 // RetrievalSummary is the compact retrieval view stored with each answer.
 type RetrievalSummary struct {
-	Seeds       []string `json:"seeds"`
-	LexicalHits []string `json:"lexical_hits"`
-	Paths       []string `json:"paths"`
-	Evidence    []string `json:"evidence"`
+	Seeds                []string `json:"seeds"`
+	LexicalHits          []string `json:"lexical_hits"`
+	Paths                []string `json:"paths"`
+	Evidence             []string `json:"evidence"`
+	QualificationSeeking bool     `json:"qualification_seeking"`
 }
 
 // CitationDetail shows why a citation is present. RelationType and
@@ -62,6 +63,7 @@ func retrievalSummary(ret retrieve.Result) RetrievalSummary {
 	summary := RetrievalSummary{
 		Seeds: append([]string{}, ret.SeedNames...), LexicalHits: []string{},
 		Paths: []string{}, Evidence: []string{},
+		QualificationSeeking: ret.QualificationSeeking,
 	}
 	for _, hit := range ret.LexicalHits {
 		summary.LexicalHits = append(summary.LexicalHits, hit.ChunkID)

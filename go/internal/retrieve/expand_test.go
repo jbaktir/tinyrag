@@ -68,14 +68,14 @@ func TestExpansionPullsOneHopByTypePriority(t *testing.T) {
 	opts.MaxChunks = 5
 	opts.NoExpand = false
 	result := Retrieve(view, "Orbit tenant jobs", opts)
-	if len(result.Evidence) != 1+MaxPulledPerHit {
-		t.Fatalf("evidence = %d chunks, want %d lexical plus per-hit cap %d: %+v", len(result.Evidence), 1, MaxPulledPerHit, result.Evidence)
+	if len(result.Evidence) != 1+MaxPulledPerHitException {
+		t.Fatalf("evidence = %d chunks, want 1 lexical plus exception per-hit cap %d: %+v", len(result.Evidence), MaxPulledPerHitException, result.Evidence)
 	}
 	if result.Evidence[0].ChunkID != "doc#0000" || result.Evidence[0].Kind != "lexical" {
 		t.Fatalf("evidence[0] = %+v, want lexical hit doc#0000", result.Evidence[0])
 	}
-	want := []string{"doc#0002", "doc#0001"}
-	wantTypes := []string{"EXCEPTION", "LIMITATION"}
+	want := []string{"doc#0002", "doc#0001", "doc#0003"}
+	wantTypes := []string{"EXCEPTION", "LIMITATION", "CONDITION"}
 	for i := range want {
 		item := result.Evidence[1+i]
 		if item.ChunkID != want[i] {
@@ -151,10 +151,10 @@ func TestPulledExceptionNeverRanksAboveLexicalHit(t *testing.T) {
 			pulled++
 		}
 	}
-	if pulled > MaxPulledPerHit {
-		t.Fatalf("pulled %d from one hit, want <= %d", pulled, MaxPulledPerHit)
+	if pulled > MaxPulledPerHitException {
+		t.Fatalf("pulled %d from one hit, want <= %d", pulled, MaxPulledPerHitException)
 	}
-	wantTypes := []string{"EXCEPTION", "LIMITATION"}
+	wantTypes := []string{"EXCEPTION", "LIMITATION", "CONDITION"}
 	pi := 0
 	for _, item := range result.Evidence {
 		if item.Kind != "pulled" {
@@ -255,8 +255,100 @@ func TestExpansionCapsPerHitAndTotalAndSkipsLexical(t *testing.T) {
 		t.Fatalf("pulled = %d, want total cap %d: %+v", pulled, MaxPulledChunks, result.Evidence)
 	}
 	for source, count := range perHit {
-		if count > MaxPulledPerHit {
-			t.Fatalf("hit %s pulled %d, want <= %d", source, count, MaxPulledPerHit)
+		if count > MaxPulledPerHitException {
+			t.Fatalf("hit %s pulled %d, want <= %d", source, count, MaxPulledPerHitException)
 		}
+	}
+}
+
+func gatedView(t *testing.T) *index.View {
+	t.Helper()
+	store := graph.NewStore(42)
+	chunks := []graph.Chunk{
+		{ID: "gate#0000", DocID: "gate", Index: 0, Heading: "Rule", Text: "Orbit tenant jobs alpha run every night."},
+		{ID: "gate#0001", DocID: "gate", Index: 1, Heading: "Second rule", Text: "Orbit tenant jobs beta run every week."},
+		{ID: "gate#0002", DocID: "gate", Index: 2, Heading: "Holiday", Text: "Work stops on public holidays."},
+		{ID: "gate#0003", DocID: "gate", Index: 3, Heading: "Cap", Text: "The nightly total is ten."},
+		{ID: "gate#0004", DocID: "gate", Index: 4, Heading: "Ticket", Text: "A signed ticket is needed first."},
+	}
+	store.AddDocument("gate", "sha", chunks, nil, nil, "rules", "gate.md")
+	store.Nodes = map[string]*graph.Node{
+		"rule":      {ID: "rule", Name: "Rule", Type: "rule", Chunks: []string{"gate#0000"}},
+		"exception": {ID: "exception", Name: "Holiday", Type: "exception", Chunks: []string{"gate#0002"}},
+		"limit":     {ID: "limit", Name: "Cap", Type: "limitation", Chunks: []string{"gate#0003"}},
+		"condition": {ID: "condition", Name: "Ticket", Type: "condition", Chunks: []string{"gate#0004"}},
+	}
+	store.Edges = map[string]*graph.Edge{}
+	for _, e := range []struct{ target, rel, chunk string }{
+		{"exception", "EXCEPTION", "gate#0002"},
+		{"limit", "LIMITATION", "gate#0003"},
+		{"condition", "CONDITION", "gate#0004"},
+	} {
+		key := "rule|" + e.rel + "|" + e.target
+		store.Edges[key] = &graph.Edge{Key: key, Source: "rule", Target: e.target, Type: e.rel, Weight: 1, Chunks: []string{"gate#0000", e.chunk}}
+	}
+	store.ExternalGraph = true
+	raw, err := index.BuildBytes(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := index.OpenBytesForTest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { view.Close() })
+	return view
+}
+
+func TestQualificationQuestionGatesPulledChunksIntoTopFive(t *testing.T) {
+	view := gatedView(t)
+	opts := DefaultOptions()
+	opts.KChunks = 2
+	opts.MaxChunks = 5
+	normal := Retrieve(view, "Which team runs Orbit tenant jobs alpha?", opts)
+	if normal.QualificationSeeking {
+		t.Fatalf("normal question classified as qualification-seeking")
+	}
+	if len(normal.Evidence) < 2 || normal.Evidence[1].Kind != "lexical" {
+		t.Fatalf("normal question must keep lexical hits first: %+v", normal.Evidence)
+	}
+	gated := Retrieve(view, "What exception applies to Orbit tenant jobs alpha?", opts)
+	if !gated.QualificationSeeking {
+		t.Fatalf("exception question not classified as qualification-seeking")
+	}
+	if len(gated.Evidence) < 5 {
+		t.Fatalf("gated evidence too short: %+v", gated.Evidence)
+	}
+	if gated.Evidence[0].Kind != "lexical" || gated.Evidence[0].ChunkID != gated.LexicalHits[0].ChunkID {
+		t.Fatalf("gated evidence[0] must be the first lexical hit: %+v", gated.Evidence)
+	}
+	wantPulled := []struct{ chunkID, rel string }{
+		{"gate#0002", "EXCEPTION"},
+		{"gate#0003", "LIMITATION"},
+		{"gate#0004", "CONDITION"},
+	}
+	for i, want := range wantPulled {
+		item := gated.Evidence[1+i]
+		if item.ChunkID != want.chunkID || item.Kind != "pulled" {
+			t.Fatalf("gated evidence[%d] = %+v, want pulled %s", 1+i, item, want.chunkID)
+		}
+		if len(item.PulledBy) == 0 || item.PulledBy[0].RelationType != want.rel {
+			t.Fatalf("gated evidence[%d] relation = %+v, want %s", 1+i, item.PulledBy, want.rel)
+		}
+	}
+	// Pulled chunks sit inside top five, before the second lexical hit.
+	secondLexical := gated.LexicalHits[1].ChunkID
+	secondPos := -1
+	for i, item := range gated.Evidence {
+		if item.ChunkID == secondLexical {
+			secondPos = i
+			break
+		}
+	}
+	if secondPos <= len(wantPulled) {
+		t.Fatalf("second lexical hit at %d, want after gated pulled chunks: %+v", secondPos, gated.Evidence)
+	}
+	if gated.Evidence[0].ChunkID == secondLexical {
+		t.Fatalf("first lexical hit duplicated")
 	}
 }

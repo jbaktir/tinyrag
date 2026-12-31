@@ -333,15 +333,15 @@ Other limits and facts a reader must know:
 
 Graph builds over the 242-chunk exception store. Edge coverage of the 40 exception chunks: pattern pass only 34/40 (linked directly to own rule 3/40), pattern+LLM 39/40 (linked directly to own rule 19/40). Last offline-extractor run had 0/40.
 
-The LLM graph lifts the exception split (22/40 pulled in evidence vs 0/40 keyword, 8/40 pattern-only). Lexical hits stay in BM25 order and pulled chunks come after all lexical hits, so the original 300 keeps R@5 0.910 and doc hit@1 0.877 (keyword baseline). The exception chunk is pulled after the lexical top 5, not inside it. See `exception_graph/RESULTS.md` for both metrics and the crowding-out rows.
+A query classifier flags qualification-seeking questions and puts pulled EXCEPTION, LIMITATION and CONDITION chunks right after the first lexical hit. On the exception split it flags 40/40 and reaches 8/40 top-5 with the LLM graph (5/40 pattern-only); pulled ranks 2/3/4/5 are 6/0/2/0. Other questions keep lexical-first order, so the original 300 stays at R@5 0.910 and doc hit@1 0.877. See `exception_graph/RESULTS.md` for classifier misses and both metrics.
 
-| Mode | Exception lexical top-5 | Exception pulled in evidence | Doc hit@1 (top-5 lexical) | 300 R@5 | 300 doc hit@1 |
-|---|---|---|---|---|---|
-| Keyword (Go BM25, --no-graph) | 0.000 (0/40) | 0.000 (0/40) | 1.000 | 0.910 | 0.877 |
-| Pattern graph (expand on) | 0.000 (0/40) | 0.200 (8/40) | 1.000 | 0.910 | 0.877 |
-| Pattern graph (--no-expand) | 0.000 (0/40) | 0.000 (0/40) | 1.000 | 0.910 | 0.877 |
-| LLM graph (expand on) | 0.000 (0/40) | 0.550 (22/40) | 1.000 | 0.910 | 0.877 |
-| LLM graph (--no-expand) | 0.000 (0/40) | 0.000 (0/40) | 1.000 | 0.910 | 0.877 |
+| Mode | Flagged | Exception top-5 | Pulled ranks 2/3/4/5 | Exception in evidence | 300 R@5 | 300 doc hit@1 |
+|---|---|---|---|---|---|---|
+| Keyword (Go BM25, --no-graph) | 40/40 | 0.000 (0/40) | 0/0/0/0 | 0.000 (0/40) | 0.910 | 0.877 |
+| Pattern graph (expand on) | 40/40 | 0.125 (5/40) | 1/3/1/0 | 0.200 (8/40) | 0.910 | 0.877 |
+| Pattern graph (--no-expand) | 40/40 | 0.000 (0/40) | 0/0/0/0 | 0.000 (0/40) | 0.910 | 0.877 |
+| LLM graph (expand on) | 40/40 | 0.200 (8/40) | 6/0/2/0 | 0.550 (22/40) | 0.910 | 0.877 |
+| LLM graph (--no-expand) | 40/40 | 0.000 (0/40) | 0/0/0/0 | 0.000 (0/40) | 0.910 | 0.877 |
 
 Full tables, edge counts per type, cause counts and all 40 rows: `exception_graph/RESULTS.md`.
 

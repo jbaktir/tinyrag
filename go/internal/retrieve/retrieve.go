@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jbaktir/tinyrag/internal/index"
+	"github.com/jbaktir/tinyrag/internal/qualify"
 )
 
 // MaxFocusPaths is the maximum number of focus paths kept.
@@ -16,9 +17,12 @@ const MaxFocusPaths = 3
 
 // MaxPulledChunks is the cap on 1-hop related chunks pulled from top hits.
 // MaxPulledPerHit is the cap on pulled chunks from one top lexical hit.
+// MaxPulledPerHitException raises that cap when the hit has a direct
+// EXCEPTION edge.
 const (
-	MaxPulledChunks = 4
-	MaxPulledPerHit = 2
+	MaxPulledChunks          = 4
+	MaxPulledPerHit          = 2
+	MaxPulledPerHitException = 3
 )
 
 // Options controls retrieval.
@@ -77,15 +81,16 @@ type PathInfo struct {
 
 // Result is the full retrieval result.
 type Result struct {
-	Query            string       `json:"query"`
-	UseGraph         bool         `json:"use_graph"`
-	ChunksConsidered int          `json:"chunks_considered"`
-	LexicalHits      []LexicalHit `json:"lexical_hits"`
-	Seeds            []string     `json:"seeds"`
-	SeedNames        []string     `json:"seed_names"`
-	Paths            []PathInfo   `json:"paths"`
-	FocusPaths       []index.Path `json:"-"`
-	Evidence         []Evidence   `json:"evidence"`
+	Query                string       `json:"query"`
+	UseGraph             bool         `json:"use_graph"`
+	ChunksConsidered     int          `json:"chunks_considered"`
+	LexicalHits          []LexicalHit `json:"lexical_hits"`
+	Seeds                []string     `json:"seeds"`
+	SeedNames            []string     `json:"seed_names"`
+	Paths                []PathInfo   `json:"paths"`
+	FocusPaths           []index.Path `json:"-"`
+	QualificationSeeking bool         `json:"qualification_seeking"`
+	Evidence             []Evidence   `json:"evidence"`
 }
 
 func round4(value float64) float64 {
@@ -98,6 +103,7 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 		Query: query, UseGraph: opts.UseGraph, ChunksConsidered: view.ChunkCount(),
 		LexicalHits: []LexicalHit{}, Seeds: []string{}, SeedNames: []string{},
 		Paths: []PathInfo{}, FocusPaths: []index.Path{}, Evidence: []Evidence{},
+		QualificationSeeking: qualify.IsQualificationSeeking(query),
 	}
 	queryTerms := index.QueryTerms(query)
 	scorer := opts.Scorer
@@ -139,13 +145,14 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 
 	if view.ExternalGraph() && !opts.NoExpand {
 		type pullCandidate struct {
-			priority int
-			relType  string
-			hitOrder int
-			edgeIdx  uint32
-			source   string
-			target   uint32
-			directed bool
+			priority        int
+			relType         string
+			hitOrder        int
+			edgeIdx         uint32
+			source          string
+			target          uint32
+			directed        bool
+			directException bool
 		}
 		containsChunk := func(list []uint32, target uint32) bool {
 			for _, ci := range list {
@@ -156,6 +163,7 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 			return false
 		}
 		candidates := []pullCandidate{}
+		hitDirectException := map[int]bool{}
 		for hitOrder, hit := range hits {
 			for ei := uint32(0); ei < uint32(view.EdgeCount()); ei++ {
 				edgeChunks := view.EdgeChunks(ei)
@@ -186,10 +194,14 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 					if ci == hit.ChunkIdx {
 						continue
 					}
+					directed := hitIsSource && containsChunk(view.NodeChunks(targetNode), ci)
+					if directed && relType == "EXCEPTION" {
+						hitDirectException[hitOrder] = true
+					}
 					candidates = append(candidates, pullCandidate{
 						priority: priority, relType: relType, hitOrder: hitOrder,
 						edgeIdx: ei, source: hit.ChunkID, target: ci,
-						directed: hitIsSource && containsChunk(view.NodeChunks(targetNode), ci),
+						directed: directed,
 					})
 				}
 			}
@@ -239,7 +251,11 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 			if pulled >= MaxPulledChunks {
 				break
 			}
-			if perHit[candidate.hitOrder] >= MaxPulledPerHit {
+			perHitCap := MaxPulledPerHit
+			if hitDirectException[candidate.hitOrder] {
+				perHitCap = MaxPulledPerHitException
+			}
+			if perHit[candidate.hitOrder] >= perHitCap {
 				continue
 			}
 			if seenPulled[targetID] {
@@ -348,7 +364,7 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 		}
 	}
 	if view.ExternalGraph() {
-		result.Evidence = orderedEvidence(evidence, lexicalOrder, pulledOrder, graphOrder, opts.MaxChunks)
+		result.Evidence = orderedEvidence(evidence, lexicalOrder, pulledOrder, graphOrder, opts.MaxChunks, result.QualificationSeeking)
 	} else {
 		result.Evidence = rankEvidence(evidence, opts.MaxChunks)
 	}
@@ -358,7 +374,7 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 // orderedEvidence keeps lexical hits in BM25 order, then appends pulled chunks
 // in pull order, then extra graph-path chunks up to the non-pulled budget.
 // Pulled chunks never displace lexical hits.
-func orderedEvidence(evidence map[string]*Evidence, lexicalOrder, pulledOrder, graphOrder []string, maxChunks int) []Evidence {
+func orderedEvidence(evidence map[string]*Evidence, lexicalOrder, pulledOrder, graphOrder []string, maxChunks int, gated bool) []Evidence {
 	items := make([]Evidence, 0, len(lexicalOrder)+len(pulledOrder)+len(graphOrder))
 	copyItem := func(chunkID string) {
 		item, ok := evidence[chunkID]
@@ -373,17 +389,50 @@ func orderedEvidence(evidence map[string]*Evidence, lexicalOrder, pulledOrder, g
 		}
 		items = append(items, copied)
 	}
-	nonPulled := 0
+	lexical := make([]string, 0, len(lexicalOrder))
 	for _, chunkID := range lexicalOrder {
-		if maxChunks > 0 && nonPulled >= maxChunks {
+		if maxChunks > 0 && len(lexical) >= maxChunks {
 			break
 		}
-		copyItem(chunkID)
-		nonPulled++
+		lexical = append(lexical, chunkID)
 	}
-	for _, chunkID := range pulledOrder {
-		copyItem(chunkID)
+	isGatedPull := func(chunkID string) bool {
+		item := evidence[chunkID]
+		if item == nil || len(item.PulledBy) == 0 {
+			return false
+		}
+		switch strings.ToUpper(item.PulledBy[0].RelationType) {
+		case "EXCEPTION", "LIMITATION", "CONDITION":
+			return true
+		}
+		return false
 	}
+	if gated && len(lexical) > 0 {
+		// Qualification-seeking questions put pulled exception, limitation and
+		// condition chunks right after the first lexical hit, inside top 5.
+		copyItem(lexical[0])
+		for _, chunkID := range pulledOrder {
+			if isGatedPull(chunkID) {
+				copyItem(chunkID)
+			}
+		}
+		for _, chunkID := range lexical[1:] {
+			copyItem(chunkID)
+		}
+		for _, chunkID := range pulledOrder {
+			if !isGatedPull(chunkID) {
+				copyItem(chunkID)
+			}
+		}
+	} else {
+		for _, chunkID := range lexical {
+			copyItem(chunkID)
+		}
+		for _, chunkID := range pulledOrder {
+			copyItem(chunkID)
+		}
+	}
+	nonPulled := len(lexical)
 	for _, chunkID := range graphOrder {
 		if maxChunks > 0 && nonPulled >= maxChunks {
 			break

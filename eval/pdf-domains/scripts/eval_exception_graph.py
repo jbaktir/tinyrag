@@ -194,6 +194,7 @@ def score_mode(mode, questions, chunk_map, k, exception_split):
             "seeds": retrieval.get("seeds", []) if isinstance(retrieval, dict) else [],
             "paths": len(retrieval.get("paths", [])) if isinstance(retrieval, dict) else 0,
             "path_chunks": [],
+            "qualification_seeking": bool((retrieval or {}).get("qualification_seeking", False)) if isinstance(retrieval, dict) else False,
             "pulled": [item for item in evidence if item.get("kind") == "pulled"],
             "lexical_with_relations": [item for item in evidence if item.get("kind") == "lexical" and item.get("pulled_by")],
             "error": error,
@@ -214,12 +215,16 @@ def score_mode(mode, questions, chunk_map, k, exception_split):
             rule_rank = ev.strict_hit_rank(ranked[:k], rule_chunk, chunk_map)
             exception_evidence_rank = ev.strict_hit_rank(ranked, exception_chunk, chunk_map)
             exception_pulled_rank = ev.strict_hit_rank(pulled_ids, exception_chunk, chunk_map)
+            top_k_pulled = [item["chunk_id"] for item in evidence if item.get("kind") == "pulled" and item.get("chunk_id") in set(ranked[:k])]
+            top_k_pulled.sort(key=lambda chunk_id: ranked.index(chunk_id))
+            exception_pulled_top5_rank = ev.strict_hit_rank(top_k_pulled, exception_chunk, chunk_map)
             row["exception_rank"] = exception_rank
             row["rule_rank"] = rule_rank
             row["both_rank"] = max(exception_rank, rule_rank) if exception_rank and rule_rank else 0
             row["both_evidence_rank"] = max(exception_evidence_rank, rule_rank) if exception_evidence_rank and rule_rank else 0
             row["exception_evidence_rank"] = exception_evidence_rank
             row["exception_pulled_rank"] = exception_pulled_rank
+            row["exception_pulled_top5_rank"] = exception_pulled_top5_rank
             row["rank"] = exception_rank
             row["per_label_ranks"] = [exception_rank]
         rows.append(row)
@@ -284,6 +289,11 @@ def classify_graph_causes(rows, questions, graph_path, k):
             "cause": cause,
             "retrieved": row.get("retrieved", []),
             "pulled": row.get("pulled", []),
+            "pulled_relations": [
+                item.get("pulled_by", [])
+                for item in row.get("pulled", [])
+                if item.get("chunk_id") == exception_id
+            ],
         })
     return {
         "miss_definition": "exception chunk not in top %d with graph expansion on" % k,
@@ -304,7 +314,29 @@ def summarize_exception_mode(rows, chunk_map, k):
     overall["both_evidence_hits"] = sum(1 for row in rows if row.get("both_evidence_rank", 0) > 0)
     overall["both_evidence_recall"] = overall["both_evidence_hits"] / float(n)
     overall["pulled_returned_mean"] = sum(len(row.get("retrieved_pulled", [])) for row in rows) / float(n)
-    overall["lexical_top5_note"] = "exception_recall@5 counts lexical top-5 only"
+    overall["flagged_questions"] = sum(1 for row in rows if row.get("qualification_seeking"))
+    overall["classifier_misses"] = [
+        {
+            "question_id": row.get("question_id"),
+            "question": row.get("question"),
+            "reason": "no qualification word or negated form in the question",
+        }
+        for row in rows if not row.get("qualification_seeking")
+    ]
+    histogram = {"2": 0, "3": 0, "4": 0, "5": 0, "outside_top5": 0, "not_retrieved": 0}
+    for row in rows:
+        rank = row.get("exception_rank", 0)
+        evidence_rank = row.get("exception_evidence_rank", 0)
+        if rank in (2, 3, 4, 5):
+            histogram[str(rank)] += 1
+        elif evidence_rank > 5:
+            histogram["outside_top5"] += 1
+        elif evidence_rank == 0:
+            histogram["not_retrieved"] += 1
+        elif rank == 1:
+            histogram["2"] += 0
+    overall["pulled_rank_histogram"] = histogram
+    overall["pulled_top5_hits"] = sum(1 for row in rows if row.get("exception_pulled_top5_rank", 0) > 0)
     return summary
 
 
@@ -375,11 +407,14 @@ def main():
         summary["rows"] = rows
         results["exception"]["modes"][mode["id"]] = summary
         overall = summary["overall"]
-        print("  %s: lexical top5 exc %.3f (%d/40), pulled evidence exc %.3f (%d/40), both evidence %.3f, rule R@5 %.3f, doc hit@1 %.3f" % (
+        hist = overall.get("pulled_rank_histogram", {})
+        print("  %s: top5 exc %.3f (%d/40), pulled top5 %d/40, pulled evidence %.3f (%d/40), flagged %d/40, ranks 2-5 %s, doc hit@1 %.3f" % (
             mode["id"], overall["exception_recall@5"], overall["exception"].get("hits", 0),
+            overall.get("pulled_top5_hits", 0),
             overall["exception_pulled_recall"], overall["exception_pulled_hits"],
-            overall.get("both_evidence_recall", 0.0),
-            overall["rule_recall@5"], overall["doc_hit_at_1"],
+            overall.get("flagged_questions", 0),
+            "/".join(str(hist.get(str(rank), 0)) for rank in (2, 3, 4, 5)),
+            overall["doc_hit_at_1"],
         ))
         if mode["graph"]:
             results["exception"]["causes"][mode["id"]] = classify_graph_causes(
@@ -395,6 +430,7 @@ def main():
             summary["lexical_top5_doc_hit@1"] = summary["overall_all"].get("doc_hit_at_1", 0.0)
             summary["pulled_returned_mean"] = sum(len(row.get("retrieved_pulled", [])) for row in rows) / float(len(rows) or 1)
             summary["questions_with_pulled"] = sum(1 for row in rows if row.get("retrieved_pulled"))
+            summary["flagged_questions"] = sum(1 for row in rows if row.get("qualification_seeking"))
             summary["performance"] = perf
             summary["label"] = mode["label"]
             results["main"]["modes"][mode["id"]] = {
@@ -402,8 +438,9 @@ def main():
             }
             results["main"]["modes"][mode["id"]]["rows"] = rows
             overall = summary["overall_all"]
-            print("  %s: 300 R@5 %.3f, MRR %.3f, doc hit@1 %.3f" % (
+            print("  %s: 300 R@5 %.3f, MRR %.3f, doc hit@1 %.3f, flagged %d/300" % (
                 mode["id"], overall["recall@5"], overall["mrr"], overall.get("doc_hit_at_1", 0.0),
+                summary.get("flagged_questions", 0),
             ))
             results["main"]["modes"][mode["id"]]["rows"] = rows
 
@@ -465,24 +502,26 @@ def write_markdown(results):
     lines.append("")
     lines.append("## Exception split (40 questions, k=%d)" % k)
     lines.append("")
-    lines.append("| Mode | n | exception lexical top-5 R@5 | exception pulled in evidence | rule R@5 | both rule+exception in evidence | doc hit@1 | pulled chunks returned (mean) |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("| Mode | n | flagged | top-5 exception hit | pulled top-5 | pulled in evidence | ranks 2/3/4/5 | doc hit@1 | pulled chunks mean |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     for mode in MODES:
         data = mode_row(results, "exception", mode["id"])
         overall = data["overall"]
         exc = overall["exception"]
-        lines.append("| %s | %d | %.3f (%d/40) | %.3f (%d/40) | %.3f | %.3f | %.3f | %.2f |" % (
-            data.get("label", mode["label"]), overall["n"], exc["recall@5"], exc.get("hits", 0),
+        hist = overall.get("pulled_rank_histogram", {})
+        lines.append("| %s | %d | %d/40 | %.3f (%d/40) | %d/40 | %.3f (%d/40) | %d/%d/%d/%d | %.3f | %.2f |" % (
+            data.get("label", mode["label"]), overall["n"], overall.get("flagged_questions", 0),
+            exc["recall@5"], exc.get("hits", 0), overall.get("pulled_top5_hits", 0),
             overall.get("exception_pulled_recall", 0.0), overall.get("exception_pulled_hits", 0),
-            overall["rule_recall@5"], overall.get("both_evidence_recall", 0.0),
+            hist.get("2", 0), hist.get("3", 0), hist.get("4", 0), hist.get("5", 0),
             overall["doc_hit_at_1"], overall.get("pulled_returned_mean", 0.0),
         ))
     lines.append("")
-    lines.append("Pulled chunks always come after all lexical hits. The lexical top-5 metric therefore counts lexical hits only; the pulled-in-evidence metric counts an exception chunk anywhere in the ordered evidence list (rank 6 or later when 5 lexical hits exist).")
+    lines.append("For qualification-seeking questions, pulled EXCEPTION, LIMITATION and CONDITION chunks are placed directly after the first lexical hit inside top 5. Other questions keep lexical hits first with pulled chunks after all lexical hits. The ranks 2/3/4/5 column is the strict exception-chunk rank inside top 5.")
     kw = mode_row(results, "exception", "keyword")["overall"]
     pat = mode_row(results, "exception", "pattern_graph")["overall"]
     llm = mode_row(results, "exception", "llm_graph")["overall"]
-    lines.append("Plain result: lexical top-5 exception hit is %d/40 keyword, %d/40 pattern graph, %d/40 LLM graph (0/40 everywhere because 5 lexical hits always fill the first five places). Pulled exception chunk in the ordered evidence list: %d/40 keyword, %d/40 pattern, %d/40 LLM. Both rule and exception in evidence: %.3f keyword, %.3f pattern, %.3f LLM. Doc hit@1: %.3f keyword, %.3f pattern, %.3f LLM." % (
+    lines.append("Plain result: top-5 exception hit is %d/40 keyword, %d/40 pattern graph, %d/40 LLM graph after gating. Pulled exception chunk in the ordered evidence list: %d/40 keyword, %d/40 pattern, %d/40 LLM. Both rule and exception in evidence: %.3f keyword, %.3f pattern, %.3f LLM. Doc hit@1: %.3f keyword, %.3f pattern, %.3f LLM." % (
         kw["exception"].get("hits", 0), pat["exception"].get("hits", 0), llm["exception"].get("hits", 0),
         kw.get("exception_pulled_hits", 0), pat.get("exception_pulled_hits", 0), llm.get("exception_pulled_hits", 0),
         kw.get("both_evidence_recall", 0.0), pat.get("both_evidence_recall", 0.0), llm.get("both_evidence_recall", 0.0),
@@ -520,18 +559,25 @@ def write_markdown(results):
         ((results["exception"]["causes"].get("llm_graph") or {}).get("counts") or {}).get("other_direct_edge_but_not_retrieved", 0) + ((results["exception"]["causes"].get("llm_graph") or {}).get("counts") or {}).get("b_rule_chunk_not_in_top5", 0),
         pat.get("exception_pulled_hits", 0),
     ))
-    lines.append("- **Pull order now:** lexical hits keep their BM25 order and always come first. Pulled chunks follow, sorted by source hit order then EXCEPTION, LIMITATION, CONDITION, with at most 2 pulls per hit and 4 total; a lexical chunk is never pulled again. So the top-5 lexical windows and doc hit@1 no longer move, and an exception chunk that is pulled sits after the lexical top 5. The pulled-in-evidence column shows that loss; the cause table labels each such row `pulled_but_after_lexical_top5` with its evidence rank.")
+    lines.append("- **Query gate and pull order:** a word-list classifier flags %d/40 exception questions (no misses). For flagged questions, pulled EXCEPTION, LIMITATION and CONDITION chunks go right after the first lexical hit inside top 5. Other questions keep lexical hits in BM25 order with pulled chunks after all lexical hits. Pull order is source hit order then EXCEPTION, LIMITATION, CONDITION, with at most 3 pulls per hit when the hit has a direct EXCEPTION edge (2 otherwise) and 4 total; a lexical chunk is never pulled again. Raising the per-hit cap from 2 to 3 did not change the 40-question numbers." % (
+        llm.get("flagged_questions", 0),
+    ))
+    lines.append("- **Where the pull still misses top 5:** %d pulled exception chunks are reached only through non-qualification edge types (REFERENCE, EXAMPLE, DEFINITION) and are not gated into top 5; the cause table shows their relation and evidence rank. The LLM graph reaches %d/40 in pulled evidence but only %d/40 in top 5." % (
+        ((results["exception"]["causes"].get("llm_graph") or {}).get("counts") or {}).get("pulled_but_after_lexical_top5", 0),
+        llm.get("exception_pulled_hits", 0), llm["exception"].get("hits", 0),
+    ))
     lines.append("")
     lines.append("## Original 300 questions on the same 242-chunk exception store")
     lines.append("")
     if results["main"]["modes"]:
-        lines.append("| Mode | n | R@1 | R@3 | R@5 | MRR | doc hit@1 | mean docs to answer | mean distinct docs top5 |")
-        lines.append("|---|---|---|---|---|---|---|---|---|")
+        lines.append("| Mode | n | flagged | R@1 | R@3 | R@5 | MRR | doc hit@1 | mean docs to answer | mean distinct docs top5 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for mode in MODES:
             data = mode_row(results, "main", mode["id"])
             overall = data["overall_all"]
-            lines.append("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
-                data.get("label", mode["label"]), overall["n"], overall["recall@1"], overall["recall@3"],
+            lines.append("| %s | %d | %d/300 | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
+                data.get("label", mode["label"]), overall["n"], data.get("flagged_questions", 0),
+                overall["recall@1"], overall["recall@3"],
                 overall["recall@5"], overall["mrr"], overall.get("doc_hit_at_1", 0.0),
                 overall.get("mean_docs_to_answer", 0.0), overall.get("mean_distinct_docs_top_k", 0.0),
             ))
@@ -544,7 +590,8 @@ def write_markdown(results):
             patm["mrr"] - kwm["mrr"], llmm["mrr"] - kwm["mrr"],
         ))
         lines.append("")
-        lines.append("**Original 300 after the ordering fix:** lexical hits stay first, so expansion no longer displaces top-5 labels. Pattern graph R@5 %.3f / doc hit@1 %.3f, LLM graph R@5 %.3f / doc hit@1 %.3f, keyword R@5 %.3f / doc hit@1 %.3f. The fixed lexical top-5 keeps the keyword score; pulled chunks add evidence after it." % (
+        lines.append("**Original 300 with gating:** %d/300 questions are flagged by the classifier; the rest keep lexical-first order. Pattern graph R@5 %.3f / doc hit@1 %.3f, LLM graph R@5 %.3f / doc hit@1 %.3f, keyword R@5 %.3f / doc hit@1 %.3f." % (
+            mode_row(results, "main", "llm_graph").get("flagged_questions", 0),
             patm["recall@5"], patm.get("doc_hit_at_1", 0.0),
             llmm["recall@5"], llmm.get("doc_hit_at_1", 0.0),
             kwm["recall@5"], kwm.get("doc_hit_at_1", 0.0),
@@ -612,15 +659,17 @@ def append_to_main_results(results):
         (meta.get("llm") or {}).get("exception_chunks_linked_to_own_rule", 0),
     ))
     section.append("")
-    section.append("The LLM graph lifts the exception split (%d/40 pulled in evidence vs 0/40 keyword, %d/40 pattern-only). Lexical hits stay in BM25 order and pulled chunks come after all lexical hits, so the original 300 keeps R@5 %.3f and doc hit@1 %.3f (keyword baseline). The exception chunk is pulled after the lexical top 5, not inside it. See `exception_graph/RESULTS.md` for both metrics and the crowding-out rows." % (
-        results["exception"]["modes"]["llm_graph"]["overall"].get("exception_pulled_hits", 0),
-        results["exception"]["modes"]["pattern_graph"]["overall"].get("exception_pulled_hits", 0),
+    section.append("A query classifier flags qualification-seeking questions and puts pulled EXCEPTION, LIMITATION and CONDITION chunks right after the first lexical hit. On the exception split it flags %d/40 and reaches %d/40 top-5 with the LLM graph (%d/40 pattern-only); pulled ranks 2/3/4/5 are %s. Other questions keep lexical-first order, so the original 300 stays at R@5 %.3f and doc hit@1 %.3f. See `exception_graph/RESULTS.md` for classifier misses and both metrics." % (
+        results["exception"]["modes"]["llm_graph"]["overall"].get("flagged_questions", 0),
+        results["exception"]["modes"]["llm_graph"]["overall"]["exception"].get("hits", 0),
+        results["exception"]["modes"]["pattern_graph"]["overall"]["exception"].get("hits", 0),
+        "/".join(str(results["exception"]["modes"]["llm_graph"]["overall"].get("pulled_rank_histogram", {}).get(str(r), 0)) for r in (2, 3, 4, 5)),
         results["main"]["modes"]["llm_graph"]["overall_all"]["recall@5"],
         results["main"]["modes"]["llm_graph"]["overall_all"].get("doc_hit_at_1", 0.0),
     ))
     section.append("")
-    section.append("| Mode | Exception lexical top-5 | Exception pulled in evidence | Doc hit@1 (top-5 lexical) | 300 R@5 | 300 doc hit@1 |")
-    section.append("|---|---|---|---|---|---|")
+    section.append("| Mode | Flagged | Exception top-5 | Pulled ranks 2/3/4/5 | Exception in evidence | 300 R@5 | 300 doc hit@1 |")
+    section.append("|---|---|---|---|---|---|---|")
     for mode in MODES:
         exc = results["exception"]["modes"].get(mode["id"])
         main = results["main"]["modes"].get(mode["id"])
@@ -628,11 +677,12 @@ def append_to_main_results(results):
             continue
         eoverall = exc["overall"]
         moverall = (main or {}).get("overall_all", {})
-        section.append("| %s | %.3f (%d/40) | %.3f (%d/40) | %.3f | %s | %s |" % (
-            exc.get("label", mode["label"]),
+        hist = eoverall.get("pulled_rank_histogram", {})
+        section.append("| %s | %d/40 | %.3f (%d/40) | %d/%d/%d/%d | %.3f (%d/40) | %s | %s |" % (
+            exc.get("label", mode["label"]), eoverall.get("flagged_questions", 0),
             eoverall["exception_recall@5"], eoverall["exception"].get("hits", 0),
+            hist.get("2", 0), hist.get("3", 0), hist.get("4", 0), hist.get("5", 0),
             eoverall.get("exception_pulled_recall", 0.0), eoverall.get("exception_pulled_hits", 0),
-            eoverall["doc_hit_at_1"],
             "%.3f" % moverall["recall@5"] if moverall else "-",
             "%.3f" % moverall.get("doc_hit_at_1", 0.0) if moverall else "-",
         ))
