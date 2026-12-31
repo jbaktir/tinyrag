@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Local gate: Python reference tests and dry run, Go vet/tests and dry run,
-# plus the standalone RIE run when aws-lambda-rie is installed.
+# One gate command: build the Go binaries, run the unit tests, run the README
+# examples on checked-in fixtures (fixture corpus + examples/docs folder), and
+# run the standalone RIE memory gate when aws-lambda-rie is installed.
 # Usage: gate.sh [all|python-only|go-only]
+# CI calls: gate.sh (full gate) and gate.sh python-only (Python matrix).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MODE="${1:-all}"
@@ -42,23 +44,27 @@ fi
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "go-only" ]; then
   echo
-  echo "== Go vet and unit tests =="
+  echo "== Build (scripts/build.sh) =="
   if ! command -v go >/dev/null 2>&1; then
     echo "go not found in PATH" >&2
     exit 1
   fi
+  bash scripts/build.sh
+
+  echo
+  echo "== Go vet and unit tests (includes examples/ tests) =="
   (cd go && go vet ./... && go test ./...)
 
   echo
-  echo "== Go offline dry run on the fixture corpus =="
+  echo "== README example: fixture corpus ingest, build, ask, eval =="
   TMPG="$(mktemp -d)"
   trap 'rm -rf "$TMPG"' EXIT
-  (cd go && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$TMPG/tinyrag" ./cmd/tinyrag)
-  "$TMPG/tinyrag" version
-  "$TMPG/tinyrag" ingest corpus --store "$TMPG/store.json"
-  "$TMPG/tinyrag" build --store "$TMPG/store.json" --index "$TMPG/graph.idx"
-  "$TMPG/tinyrag" ask "Which company employs the engineer who maintains Orbit?" --index "$TMPG/graph.idx"
-  "$TMPG/tinyrag" eval --index "$TMPG/graph.idx" --gold eval/gold.jsonl --out "$TMPG/eval.json"
+  ./dist/tinyrag version
+  ./dist/tinyrag ingest corpus --store "$TMPG/store.json"
+  ./dist/tinyrag build --store "$TMPG/store.json" --index "$TMPG/graph.idx"
+  ./dist/tinyrag summarize --store "$TMPG/store.json" >/dev/null
+  ./dist/tinyrag ask "Which company employs the engineer who maintains Orbit?" --index "$TMPG/graph.idx"
+  ./dist/tinyrag eval --index "$TMPG/graph.idx" --gold eval/gold.jsonl --out "$TMPG/eval.json"
 
   python3 - "$TMPG/eval.json" <<'PY'
 import json
@@ -80,6 +86,10 @@ if report["graph"]["config"] != report["no_graph"]["config"]:
     sys.exit(1)
 PY
 
+  echo
+  echo "== README example: tinyrag qa on examples/docs =="
+  bash examples/qa_folder.sh
+
   RIE_BIN=""
   for candidate in "$HOME/.local/bin/aws-lambda-rie" "$HOME/.local/bin/aws-lambda-rie-v1.20"; do
     if [ -x "$candidate" ]; then
@@ -90,7 +100,7 @@ PY
   if [ -n "$RIE_BIN" ] || command -v aws-lambda-rie >/dev/null 2>&1; then
     echo
     echo "== Standalone RIE run at 256 MB =="
-    bash scripts/local_rie.sh | tail -6
+    bash scripts/local_rie.sh | tail -7
   else
     echo
     echo "== Standalone RIE run skipped (aws-lambda-rie not installed) =="
