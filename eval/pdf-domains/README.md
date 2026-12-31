@@ -120,10 +120,12 @@ python3 eval/pdf-domains/scripts/eval_exception_graph.py
 
 The committed graphs and results are already in `exception_graph/`. The eval
 script only rebuilds indexes and scores the committed graphs; it does not call
-the LLM. Graph expansion improves exception recall@5 but currently outranks
-lexical hits in the evidence list, which regresses the original 300 questions
-until `--no-expand` is used; `exception_graph/RESULTS.md` reports both numbers
-and the miss causes.
+the LLM. Lexical hits stay first in BM25 order and pulled chunks come after all
+lexical hits (cap 2 per hit, 4 total), so the original 300 stays at R@5 0.910
+and doc hit@1 0.877. The exception split is reported both ways: lexical top-5
+stays 0/40, while pulled evidence reaches 22/40 with the LLM graph and 8/40 with
+the pattern graph. `exception_graph/RESULTS.md` reports both numbers, the
+crowding-out rows and the miss causes.
 
 `scripts/run_all.sh` calls `make_exception_questions.py` before "eval_retrieval.py". The exception split can also be rebuilt offline with
 `python3 eval/pdf-domains/scripts/make_exception_questions.py` (needs `text/`
@@ -162,10 +164,10 @@ python3 -m unittest discover -s eval/pdf-domains/tests -v
   so the keyword baseline and graph modes share one store. This is a special
   split, not the full-document second pass.
 - **Chunk-graph generalization limit:** the LLM pass earns its name on the 40
-  exception questions (17/40 vs 0/40 keyword; pattern only 6/40), but the
-  current related-chunk pull gives pulled chunks scores above lexical hits and
-  regresses the original 300 when expansion is on (LLM graph R@5 0.847 vs
-  keyword 0.910; `--no-expand` restores 0.913).
+  exception questions (22/40 pulled evidence vs 0/40 keyword; pattern only
+  8/40). Lexical hits keep BM25 order and pulled chunks follow after all lexical
+  hits, so the original 300 stays at R@5 0.910 and doc hit@1 0.877; the cost is
+  that an exception chunk sits after the lexical top 5, not inside it.
 - **Hit rule for the exception split:** strict answer-chunk hit (same id, char
   overlap, or ground-truth text in retrieved chunk), not any same-document chunk.
   `both` also requires the rule chunk in top 5.

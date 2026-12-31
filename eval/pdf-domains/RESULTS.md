@@ -333,15 +333,15 @@ Other limits and facts a reader must know:
 
 Graph builds over the 242-chunk exception store. Edge coverage of the 40 exception chunks: pattern pass only 34/40 (linked directly to own rule 3/40), pattern+LLM 39/40 (linked directly to own rule 19/40). Last offline-extractor run had 0/40.
 
-The LLM graph earns its name on the exception split (17/40 vs 0/40 keyword, 6/40 pattern-only), but expansion on regresses the original 300 because pulled chunks outrank lexical hits; --no-expand restores the 300 scores. See `exception_graph/RESULTS.md` for causes and the first fix.
+The LLM graph lifts the exception split (22/40 pulled in evidence vs 0/40 keyword, 8/40 pattern-only). Lexical hits stay in BM25 order and pulled chunks come after all lexical hits, so the original 300 keeps R@5 0.910 and doc hit@1 0.877 (keyword baseline). The exception chunk is pulled after the lexical top 5, not inside it. See `exception_graph/RESULTS.md` for both metrics and the crowding-out rows.
 
-| Mode | Exception R@5 | Both rule+exception R@5 | Doc hit@1 | 300 R@5 | 300 MRR |
+| Mode | Exception lexical top-5 | Exception pulled in evidence | Doc hit@1 (top-5 lexical) | 300 R@5 | 300 doc hit@1 |
 |---|---|---|---|---|---|
-| Keyword (Go BM25, --no-graph) | 0.000 (0/40) | 0.000 | 1.000 | 0.910 | 0.793 |
-| Pattern graph (expand on) | 0.150 (6/40) | 0.150 | 0.575 | 0.877 | 0.446 |
-| Pattern graph (--no-expand) | 0.000 (0/40) | 0.000 | 1.000 | 0.910 | 0.792 |
-| LLM graph (expand on) | 0.425 (17/40) | 0.425 | 0.550 | 0.847 | 0.295 |
-| LLM graph (--no-expand) | 0.000 (0/40) | 0.000 | 1.000 | 0.913 | 0.786 |
+| Keyword (Go BM25, --no-graph) | 0.000 (0/40) | 0.000 (0/40) | 1.000 | 0.910 | 0.877 |
+| Pattern graph (expand on) | 0.000 (0/40) | 0.200 (8/40) | 1.000 | 0.910 | 0.877 |
+| Pattern graph (--no-expand) | 0.000 (0/40) | 0.000 (0/40) | 1.000 | 0.910 | 0.877 |
+| LLM graph (expand on) | 0.000 (0/40) | 0.550 (22/40) | 1.000 | 0.910 | 0.877 |
+| LLM graph (--no-expand) | 0.000 (0/40) | 0.000 (0/40) | 1.000 | 0.910 | 0.877 |
 
 Full tables, edge counts per type, cause counts and all 40 rows: `exception_graph/RESULTS.md`.
 

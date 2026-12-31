@@ -35,7 +35,9 @@ type RetrievalSummary struct {
 // CitationDetail shows why a citation is present. RelationType and
 // SourceChunk are set when the cited chunk was pulled from a related edge.
 type CitationDetail struct {
-	ChunkID      string `json:"chunk_id"`
+	ChunkID string `json:"chunk_id"`
+	// Kind is "lexical" or "pulled", matching the evidence chunk kind.
+	Kind         string `json:"kind"`
 	RelationType string `json:"relation_type,omitempty"`
 	SourceChunk  string `json:"source_chunk,omitempty"`
 }
@@ -210,11 +212,27 @@ func OfflineAnswer(view *index.View, query string, ret retrieve.Result, started 
 	sentenceLower := strings.ToLower(sentence)
 
 	citations := []string{chunkItem.ChunkID}
-	citationDetails := []CitationDetail{{ChunkID: chunkItem.ChunkID}}
+	chunkKind := chunkItem.Kind
+	if chunkKind == "" {
+		chunkKind = "lexical"
+	}
+	evidenceKinds := map[string]string{}
+	for _, item := range ret.Evidence {
+		kind := item.Kind
+		if kind == "" {
+			kind = "lexical"
+		}
+		evidenceKinds[item.ChunkID] = kind
+	}
+	citationDetails := []CitationDetail{{ChunkID: chunkItem.ChunkID, Kind: chunkKind}}
 	appendCitation := func(chunkID, relType, sourceChunk string) {
+		kind := evidenceKinds[chunkID]
+		if kind == "" {
+			kind = "lexical"
+		}
 		if !containsString(citations, chunkID) {
 			citations = append(citations, chunkID)
-			citationDetails = append(citationDetails, CitationDetail{ChunkID: chunkID, RelationType: relType, SourceChunk: sourceChunk})
+			citationDetails = append(citationDetails, CitationDetail{ChunkID: chunkID, Kind: kind, RelationType: relType, SourceChunk: sourceChunk})
 			return
 		}
 		if relType == "" {
@@ -222,6 +240,7 @@ func OfflineAnswer(view *index.View, query string, ret retrieve.Result, started 
 		}
 		for i := range citationDetails {
 			if citationDetails[i].ChunkID == chunkID && citationDetails[i].RelationType == "" {
+				citationDetails[i].Kind = kind
 				citationDetails[i].RelationType = relType
 				citationDetails[i].SourceChunk = sourceChunk
 				return

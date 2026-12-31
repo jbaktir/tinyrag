@@ -375,10 +375,14 @@ func printAnswer(result answer.Result, query string) {
 	if len(result.CitationDetails) > 0 {
 		parts := []string{}
 		for _, detail := range result.CitationDetails {
+			kind := detail.Kind
+			if kind == "" {
+				kind = "lexical"
+			}
 			if detail.RelationType != "" {
-				parts = append(parts, fmt.Sprintf("%s (%s from %s)", detail.ChunkID, detail.RelationType, detail.SourceChunk))
+				parts = append(parts, fmt.Sprintf("%s [%s] (%s from %s)", detail.ChunkID, kind, detail.RelationType, detail.SourceChunk))
 			} else {
-				parts = append(parts, detail.ChunkID)
+				parts = append(parts, fmt.Sprintf("%s [%s]", detail.ChunkID, kind))
 			}
 		}
 		citationText = strings.Join(parts, ", ")
@@ -403,7 +407,11 @@ func printAnswer(result answer.Result, query string) {
 		for _, pull := range item.PulledBy {
 			why += fmt.Sprintf(" [%s from %s]", pull.RelationType, pull.SourceChunk)
 		}
-		fmt.Printf("  [%s] %s%s (score %.3f) %s\n", item.ChunkID, strings.Join(item.Sources, ", "), why, item.Score, text)
+		kind := item.Kind
+		if kind == "" {
+			kind = "lexical"
+		}
+		fmt.Printf("  [%s] %s %s%s (score %.3f) %s\n", item.ChunkID, kind, strings.Join(item.Sources, ", "), why, item.Score, text)
 	}
 	if result.Fallback != "" {
 		fmt.Printf("fallback: %s\n", result.Fallback)

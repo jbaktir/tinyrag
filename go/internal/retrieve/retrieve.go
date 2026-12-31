@@ -15,7 +15,11 @@ import (
 const MaxFocusPaths = 3
 
 // MaxPulledChunks is the cap on 1-hop related chunks pulled from top hits.
-const MaxPulledChunks = 4
+// MaxPulledPerHit is the cap on pulled chunks from one top lexical hit.
+const (
+	MaxPulledChunks = 4
+	MaxPulledPerHit = 2
+)
 
 // Options controls retrieval.
 type Options struct {
@@ -44,11 +48,14 @@ type PullInfo struct {
 
 // Evidence is one evidence chunk with its score and sources.
 type Evidence struct {
-	ChunkID  string     `json:"chunk_id"`
-	DocID    string     `json:"doc_id"`
-	Heading  string     `json:"heading"`
-	Text     string     `json:"text"`
-	Score    float64    `json:"score"`
+	ChunkID string  `json:"chunk_id"`
+	DocID   string  `json:"doc_id"`
+	Heading string  `json:"heading"`
+	Text    string  `json:"text"`
+	Score   float64 `json:"score"`
+	// Kind is "lexical" for BM25 or graph-path evidence and "pulled" for a
+	// related chunk added by the 1-hop pull.
+	Kind     string     `json:"kind"`
 	Sources  []string   `json:"sources"`
 	PulledBy []PullInfo `json:"pulled_by,omitempty"`
 }
@@ -112,19 +119,23 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 		result.LexicalHits = append(result.LexicalHits, LexicalHit{ChunkID: hit.ChunkID, Score: round4(norm)})
 	}
 	evidence := map[string]*Evidence{}
-	evidenceOrder := []string{}
+	lexicalSet := map[string]bool{}
+	lexicalOrder := make([]string, 0, len(hits))
 	for _, hit := range hits {
 		chunkIdx := hit.ChunkIdx
 		evidence[hit.ChunkID] = &Evidence{
 			ChunkID: hit.ChunkID, DocID: view.ChunkDocID(chunkIdx), Heading: view.ChunkHeading(chunkIdx),
-			Text: view.ChunkText(chunkIdx), Score: rawScores[hit.ChunkID], Sources: []string{"lexical"},
+			Text: view.ChunkText(chunkIdx), Score: rawScores[hit.ChunkID], Kind: "lexical", Sources: []string{"lexical"},
 		}
-		evidenceOrder = append(evidenceOrder, hit.ChunkID)
+		lexicalSet[hit.ChunkID] = true
+		lexicalOrder = append(lexicalOrder, hit.ChunkID)
 	}
 	if !opts.UseGraph {
 		result.Evidence = rankEvidence(evidence, opts.MaxChunks)
 		return result
 	}
+	pulledOrder := []string{}
+	graphOrder := []string{}
 
 	if view.ExternalGraph() && !opts.NoExpand {
 		type pullCandidate struct {
@@ -159,12 +170,14 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 					continue
 				}
 				relType := strings.ToUpper(view.EdgeType(ei))
-				priority := 2
+				priority := 3
 				switch relType {
 				case "EXCEPTION":
 					priority = 0
 				case "LIMITATION":
 					priority = 1
+				case "CONDITION":
+					priority = 2
 				}
 				sourceNode := view.EdgeSource(ei)
 				targetNode := view.EdgeTarget(ei)
@@ -181,35 +194,36 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 				}
 			}
 		}
+		// Source hit order comes first. Within one hit, closest relation types
+		// come first. Ties keep edge index order; there is no relType
+		// alphabetical tie-break.
 		sort.SliceStable(candidates, func(i, j int) bool {
 			a, b := candidates[i], candidates[j]
-			if a.priority != b.priority {
-				return a.priority < b.priority
-			}
-			if a.relType != b.relType {
-				return a.relType < b.relType
-			}
 			if a.hitOrder != b.hitOrder {
 				return a.hitOrder < b.hitOrder
+			}
+			if a.priority != b.priority {
+				return a.priority < b.priority
 			}
 			return a.edgeIdx < b.edgeIdx
 		})
 		pulled := 0
+		perHit := map[int]int{}
+		seenPulled := map[string]bool{}
 		for _, candidate := range candidates {
-			if pulled >= MaxPulledChunks {
-				break
-			}
 			targetID := view.ChunkID(candidate.target)
 			if targetID == candidate.source {
 				continue
 			}
-			pull := PullInfo{RelationType: candidate.relType, SourceChunk: candidate.source}
-			if existing := evidence[targetID]; existing != nil {
-				// Existing lexical evidence is only tagged when the edge points
-				// from the top hit to this chunk.
+			// A chunk already in the lexical list is never pulled. If a
+			// directed edge from a top hit points to it, keep the relation as
+			// citation metadata without changing its lexical kind or rank.
+			if lexicalSet[targetID] {
 				if !candidate.directed {
 					continue
 				}
+				existing := evidence[targetID]
+				pull := PullInfo{RelationType: candidate.relType, SourceChunk: candidate.source}
 				hasPull := false
 				for _, item := range existing.PulledBy {
 					if item == pull {
@@ -219,22 +233,28 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 				}
 				if !hasPull {
 					existing.PulledBy = append(existing.PulledBy, pull)
-					if !containsString(existing.Sources, "expand") {
-						existing.Sources = append(existing.Sources, "expand")
-					}
-					existing.Score = 1.8 - 0.02*float64(pulled)
-					pulled++
 				}
 				continue
 			}
-			score := 1.8 - 0.02*float64(pulled)
+			if pulled >= MaxPulledChunks {
+				break
+			}
+			if perHit[candidate.hitOrder] >= MaxPulledPerHit {
+				continue
+			}
+			if seenPulled[targetID] {
+				continue
+			}
+			seenPulled[targetID] = true
+			pull := PullInfo{RelationType: candidate.relType, SourceChunk: candidate.source}
 			evidence[targetID] = &Evidence{
 				ChunkID: targetID, DocID: view.ChunkDocID(candidate.target), Heading: view.ChunkHeading(candidate.target),
-				Text: view.ChunkText(candidate.target), Score: score, Sources: []string{"expand"},
-				PulledBy: []PullInfo{pull},
+				Text: view.ChunkText(candidate.target), Score: round4(1.8 - 0.02*float64(pulled)),
+				Kind: "pulled", Sources: []string{"pulled"}, PulledBy: []PullInfo{pull},
 			}
-			evidenceOrder = append(evidenceOrder, targetID)
+			pulledOrder = append(pulledOrder, targetID)
 			pulled++
+			perHit[candidate.hitOrder]++
 		}
 	}
 
@@ -316,9 +336,9 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 				score := math.Max(base, 0.05) + bonus
 				evidence[chunkID] = &Evidence{
 					ChunkID: chunkID, DocID: view.ChunkDocID(chunkIdx), Heading: view.ChunkHeading(chunkIdx),
-					Text: view.ChunkText(chunkIdx), Score: score, Sources: []string{"graph"},
+					Text: view.ChunkText(chunkIdx), Score: score, Kind: "lexical", Sources: []string{"graph"},
 				}
-				evidenceOrder = append(evidenceOrder, chunkID)
+				graphOrder = append(graphOrder, chunkID)
 			} else {
 				existing.Score = base + bonus + 0.15
 				if !containsString(existing.Sources, "graph") {
@@ -327,8 +347,51 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 			}
 		}
 	}
-	result.Evidence = rankEvidence(evidence, opts.MaxChunks)
+	if view.ExternalGraph() {
+		result.Evidence = orderedEvidence(evidence, lexicalOrder, pulledOrder, graphOrder, opts.MaxChunks)
+	} else {
+		result.Evidence = rankEvidence(evidence, opts.MaxChunks)
+	}
 	return result
+}
+
+// orderedEvidence keeps lexical hits in BM25 order, then appends pulled chunks
+// in pull order, then extra graph-path chunks up to the non-pulled budget.
+// Pulled chunks never displace lexical hits.
+func orderedEvidence(evidence map[string]*Evidence, lexicalOrder, pulledOrder, graphOrder []string, maxChunks int) []Evidence {
+	items := make([]Evidence, 0, len(lexicalOrder)+len(pulledOrder)+len(graphOrder))
+	copyItem := func(chunkID string) {
+		item, ok := evidence[chunkID]
+		if !ok {
+			return
+		}
+		copied := *item
+		copied.Score = round4(copied.Score)
+		copied.Sources = append([]string{}, item.Sources...)
+		if len(item.PulledBy) > 0 {
+			copied.PulledBy = append([]PullInfo{}, item.PulledBy...)
+		}
+		items = append(items, copied)
+	}
+	nonPulled := 0
+	for _, chunkID := range lexicalOrder {
+		if maxChunks > 0 && nonPulled >= maxChunks {
+			break
+		}
+		copyItem(chunkID)
+		nonPulled++
+	}
+	for _, chunkID := range pulledOrder {
+		copyItem(chunkID)
+	}
+	for _, chunkID := range graphOrder {
+		if maxChunks > 0 && nonPulled >= maxChunks {
+			break
+		}
+		copyItem(chunkID)
+		nonPulled++
+	}
+	return items
 }
 
 func rankEvidence(evidence map[string]*Evidence, maxChunks int) []Evidence {
