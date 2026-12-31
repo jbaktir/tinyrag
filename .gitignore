@@ -7,3 +7,8 @@ data/exports/
 data/llm-run.json
 data/graph.idx
 dist/
+
+# eval/pdf-domains generated data (rebuild with scripts/fetch_pdfs.py etc.)
+eval/pdf-domains/corpus/
+eval/pdf-domains/text/
+eval/pdf-domains/work/

@@ -1,0 +1,24 @@
+{
+  "completion_tokens": 36146,
+  "cross_domain": 12,
+  "date": "2026-12-31T20:43:16Z",
+  "fallback_questions": 20,
+  "llm_calls": 39,
+  "llm_questions": 276,
+  "model": "qwen4",
+  "prompt_tokens": 49848,
+  "route": "local_qwen4",
+  "single_domain": 288,
+  "split_counts": {
+    "cross_domain": 12,
+    "single_domain": 288
+  },
+  "total_questions": 300,
+  "type_counts": {
+    "comparing_sections": 22,
+    "lookup": 132,
+    "rule_or_definition": 67,
+    "table_or_number": 67,
+    "two_document_multi_hop": 12
+  }
+}

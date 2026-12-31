@@ -1,0 +1,108 @@
+# Cross-domain PDF retrieval benchmark for tinyrag
+
+This folder holds a public-PDF retrieval benchmark that proves how well tinyrag
+pulls the right chunk from many unrelated domains. It uses 11 use cases and
+32 official PDFs, chunks them on meaning with an LLM, writes verified ground
+truth per chunk, makes realistic user questions, and scores tinyrag's retriever
+in graph and no-graph modes.
+
+## What is committed and what is not
+
+Committed: `scripts/`, `manifest.json`, `chunks/`, `questions.jsonl`,
+`results.json`, `RESULTS.md`, `chunk_meta.json`, `question_meta.json`,
+`tests/`, `README.md`.
+
+Not committed (gitignored, generated):
+
+- `corpus/` - 32 PDFs, 261.3 MB, 7,489 full pages.
+- `text/` - extracted page text (`extract_text.py`).
+- `work/` - tinyrag store JSON, Go index `graph.idx`, scratch files.
+
+`scripts/fetch_pdfs.py` rebuilds the corpus: it downloads all 32 PDFs into
+`corpus/<use_case>/<name>.pdf` and checks each file's sha256 against
+`manifest.json` (it skips a file whose sha256 already matches). The manifest
+SHA-256 printed at the top of `RESULTS.md` proves a rebuilt corpus matches the
+one used for these scores. Every source swap is recorded in `manifest.json` and
+listed in `RESULTS.md`. If PDFs are already on disk but `manifest.json` is
+missing, `fetch_pdfs.py --adopt-existing` writes the manifest from them.
+
+## Folders and files
+
+- `scripts/fetch_pdfs.py` - downloads the fixed corpus into `corpus/` and writes
+  `manifest.json` (URL, title, use case, publisher, license, pages, sha256,
+  fetch date, bytes, swap notes).
+- `scripts/extract_text.py` - extracts page text with `[[PAGE n]]` markers using
+  `pdftotext -layout`, records extractor and low-text/scanned pages in
+  `manifest.json` and `text/<use_case>/<name>.json`.
+- `scripts/chunk_llm.py` - meaning-based chunking with ground truth. Uses a free
+  route only: local qwen4 (when up) or free NVIDIA/pi models. Never blocks on a
+  model; falls back to a deterministic paragraph-window chunker and records which
+  chunker produced each chunk (`chunker` field).
+- `scripts/make_questions.py` - 1 to 3 real user questions per ground-truth chunk
+  (cap near 300 total), including lookup, rule/definition, table/number, comparing
+  sections, and a separate cross-domain split (two documents from different use
+  cases). Writes `questions.jsonl` with chunk-id labels.
+- `scripts/build_store.py` - puts the benchmark chunks verbatim into a tinyrag
+  store JSON, builds the graph with tinyrag's offline extractor, and builds the
+  Go binary index.
+- `scripts/eval_retrieval.py` - runs the same questions in four modes: Go BM25
+  only (`--no-graph`, control), Go graph on, Python v0.1 graph on, and Python
+  v0.1 no-graph (previous baseline). Scores recall@1, recall@3, recall@5, MRR and
+  mean rank of the first correct chunk per use case and overall; records total
+  time, mean ms/question and peak RSS per query; writes cross-domain breakdown,
+  worst academic misses and `RESULTS.md` plus `results.json`.
+- `tests/test_pdf_domains.py` - unit tests for manifest round trip, chunk-id
+  linking, hit rule and metrics with synthetic fixtures.
+- `RESULTS.md` - the honest report. Every question stays in the scores.
+
+## One command to rerun end to end
+
+```bash
+cd /home/joe/PROJECTS/tinyrag
+bws-box-env bash eval/pdf-domains/scripts/run_all.sh
+```
+
+`bws-box-env` loads keys (LLM_API_KEY, NVIDIA_API_KEY, ...) into memory only.
+Without it, the scripts still run: qwen4 is tried first, then NVIDIA if
+`NVIDIA_API_KEY` is set, then the deterministic fallback chunker / template
+questions. Keys are never written to disk and never printed. The checked-in
+chunks and questions came from local qwen4; rerunning without LLM access will
+regenerate different fallback chunks/questions.
+
+## Rerun retrieval scoring only
+
+With `corpus/` and `text/` already present, and Go dependencies built:
+
+```bash
+cd /home/joe/PROJECTS/tinyrag
+bash scripts/gate.sh                 # builds dist/tinyrag and runs checks
+python3 eval/pdf-domains/scripts/eval_retrieval.py
+```
+
+`eval_retrieval.py` rebuilds the store, graph and Go index from the committed
+chunks/questions, then scores the four modes and rewrites `results.json` and
+`RESULTS.md`.
+
+Useful environment variables:
+
+- `PDFDOMAINS_LLM_MODEL` - NVIDIA/pi model id (default `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`).
+
+## Unit tests only
+
+```bash
+cd /home/joe/PROJECTS/tinyrag
+python3 -m unittest discover -s eval/pdf-domains/tests -v
+```
+
+## Scoring rule and limits
+
+- Hit: same chunk id, or char-span overlap in the same document, or the retrieved
+  chunk contains the labelled chunk's ground-truth span.
+- Cross-domain questions need both labelled chunks in the top k; scored separately.
+- **This cap is a limit, not a choice.** The first pass chunks/retrieves only the
+  first 10 pages and at most 5000 characters of each document, to keep LLM calls
+  cheap. The rest of long PDFs is not indexed; a second pass must index full
+  documents. Full page counts are in `manifest.json`.
+- `RESULTS.md` lists every use case under 0.8 recall@5, every swap/reason, the
+  chunker/model names, date and manifest hash, the cross-domain breakdown and the
+  worst academic misses.

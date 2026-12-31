@@ -6,6 +6,8 @@ All notable changes to tinyrag. Format follows Keep a Changelog. Fixed headings:
 
 ### Added
 
+- `eval/pdf-domains/`: cross-domain PDF retrieval benchmark (32 official PDFs in 11 use cases, 162 chunks, 300 questions, 12 cross-domain). Committed scripts, manifest, chunks, questions, results and `RESULTS.md`; the 261 MB `corpus/` and generated `text/`/`work/` are gitignored and rebuilt by `scripts/fetch_pdfs.py` (manifest SHA-256 proves the corpus). `eval_retrieval.py` scores Go (BM25 control, graph on) and Python v0.1 (graph on, no-graph baseline) with time and peak memory, per-use-case tables, cross-domain breakdown and worst academic misses.
+
 ### Changed
 
 ### Fixed
