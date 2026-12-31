@@ -14,6 +14,9 @@ MANIFEST_PATH = os.path.join(ROOT, "manifest.json")
 TEXT_DIR = os.path.join(ROOT, "text")
 CHUNKS_DIR = os.path.join(ROOT, "chunks")
 QUESTIONS_PATH = os.path.join(ROOT, "questions.jsonl")
+EXCEPTION_CHUNKS_PATH = os.path.join(ROOT, "exception_chunks.jsonl")
+EXCEPTION_QUESTIONS_PATH = os.path.join(ROOT, "exception_questions.jsonl")
+EXCEPTION_META_PATH = os.path.join(ROOT, "exception_meta.json")
 RESULTS_JSON = os.path.join(ROOT, "results.json")
 RESULTS_MD = os.path.join(ROOT, "RESULTS.md")
 
@@ -129,6 +132,23 @@ def load_all_chunks():
             mapping[row["chunk_id"]] = row
             ordered.append(row)
     return mapping, ordered
+
+
+def load_exception_chunks():
+    """Return {chunk_id: chunk} for extra exception/rule chunks, in file order."""
+    mapping = {}
+    ordered = []
+    for row in read_jsonl(EXCEPTION_CHUNKS_PATH):
+        row["chunk_id"] = row.get("chunk_id") or row.get("id")
+        if row["chunk_id"] in mapping:
+            raise ValueError("duplicate exception chunk id: %s" % row["chunk_id"])
+        mapping[row["chunk_id"]] = row
+        ordered.append(row)
+    return mapping, ordered
+
+
+def load_exception_questions():
+    return read_jsonl(EXCEPTION_QUESTIONS_PATH)
 
 
 def text_overlap(a_start, a_end, b_start, b_end):

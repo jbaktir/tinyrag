@@ -21,11 +21,15 @@ echo "== 4. questions =="
 python3 scripts/make_questions.py --force
 
 echo
-echo "== 5. retrieval evaluation + RESULTS.md =="
+echo "== 5. exception/limitation questions (offline from full text) =="
+python3 scripts/make_exception_questions.py
+
+echo
+echo "== 6. retrieval evaluation + RESULTS.md =="
 python3 scripts/eval_retrieval.py
 
 echo
-echo "== 6. unit tests =="
+echo "== 7. unit tests =="
 python3 -m unittest discover -s tests -v
 
 echo

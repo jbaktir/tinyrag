@@ -154,6 +154,69 @@ def parse_ask_json(stdout):
     return [value for value in cleaned if value], retrieval
 
 
+def strict_hit_rank(ranked_ids, target, chunk_map):
+    """Rank of the first chunk that is the target or overlaps/contains it.
+
+    Unlike lib.retrieved_hits_label, this does not treat any same-document chunk
+    as a hit. Used for the exception split where rule and exception chunks share
+    a document.
+    """
+    target_id = target.get("chunk_id") or target.get("id")
+    target_doc = target.get("doc_id")
+    target_gt = lib.normalize_ws(target.get("ground_truth", ""))
+    for position, chunk_id in enumerate(ranked_ids, start=1):
+        retrieved = chunk_map.get(chunk_id)
+        if retrieved is None:
+            continue
+        if chunk_id == target_id:
+            return position
+        if retrieved.get("doc_id") != target_doc:
+            continue
+        overlap = lib.text_overlap(
+            int(retrieved.get("char_start", 0)), int(retrieved.get("char_end", 0)),
+            int(target.get("char_start", 0)), int(target.get("char_end", 0)),
+        )
+        if overlap > 0:
+            return position
+        if target_gt and len(target_gt) >= 20 and target_gt in lib.normalize_ws(retrieved.get("text", "")):
+            return position
+    return 0
+
+
+def document_metrics_for_rows(rows, chunk_map, k):
+    n = len(rows)
+    if not n:
+        return {"doc_hit_at_1": 0.0, "mean_docs_to_answer": 0.0, "mean_distinct_docs_top_k": 0.0}
+    doc_first = 0
+    docs_to_answer = []
+    distinct_docs = []
+    for row in rows:
+        label_docs = set()
+        for label_id in row.get("labels", []):
+            chunk = chunk_map.get(label_id)
+            if chunk is not None:
+                label_docs.add(chunk.get("doc_id"))
+        retrieved_docs = []
+        for chunk_id in row.get("retrieved", []):
+            chunk = chunk_map.get(chunk_id)
+            if chunk is not None:
+                retrieved_docs.append(chunk.get("doc_id"))
+        distinct = len(set(retrieved_docs))
+        if retrieved_docs and retrieved_docs[0] in label_docs:
+            doc_first += 1
+        rank = row.get("rank", 0)
+        if rank and rank > 0:
+            docs_to_answer.append(len(set(retrieved_docs[:rank])))
+        else:
+            docs_to_answer.append(distinct)
+        distinct_docs.append(distinct)
+    return {
+        "doc_hit_at_1": doc_first / float(n),
+        "mean_docs_to_answer": sum(docs_to_answer) / float(n),
+        "mean_distinct_docs_top_k": sum(distinct_docs) / float(n),
+    }
+
+
 def score_mode(mode, questions, chunk_map, store_path, index_path, k, hops=None):
     started = time.perf_counter()
     peak_rss_kb = 0
@@ -178,7 +241,7 @@ def score_mode(mode, questions, chunk_map, store_path, index_path, k, hops=None)
             ranked = []
             error = str(exc)[:200]
         rank, per_label = lib.find_first_hit_rank(ranked[:k], labels, chunk_map)
-        rows.append({
+        row = {
             "question_id": question.get("question_id"),
             "question": question["question"],
             "type": question.get("type"),
@@ -190,8 +253,29 @@ def score_mode(mode, questions, chunk_map, store_path, index_path, k, hops=None)
             "rank": rank,
             "seeds": retrieval.get("seeds", []) if isinstance(retrieval, dict) else [],
             "paths": len(retrieval.get("paths", [])) if isinstance(retrieval, dict) else 0,
+            "path_chunks": [],
             "error": error,
-        })
+        }
+        if isinstance(retrieval, dict):
+            path_chunks = []
+            for path in retrieval.get("paths", []) or []:
+                if not isinstance(path, dict):
+                    continue
+                for chunk_id in path.get("chunks", []) or []:
+                    if chunk_id not in path_chunks:
+                        path_chunks.append(chunk_id)
+            row["path_chunks"] = path_chunks
+        if question.get("split") == "exception_limitation":
+            exception_chunk = chunk_map[question["exception_chunk_id"]]
+            rule_chunk = chunk_map[question["rule_chunk_id"]]
+            exception_rank = strict_hit_rank(ranked[:k], exception_chunk, chunk_map)
+            rule_rank = strict_hit_rank(ranked[:k], rule_chunk, chunk_map)
+            row["exception_rank"] = exception_rank
+            row["rule_rank"] = rule_rank
+            row["both_rank"] = max(exception_rank, rule_rank) if exception_rank and rule_rank else 0
+            row["rank"] = exception_rank
+            row["per_label_ranks"] = [exception_rank]
+        rows.append(row)
     elapsed = time.perf_counter() - started
     return rows, {
         "total_seconds": round(elapsed, 2),
@@ -200,7 +284,12 @@ def score_mode(mode, questions, chunk_map, store_path, index_path, k, hops=None)
     }
 
 
-def summarize_rows(rows, k):
+def add_doc_metrics(metrics, subset, chunk_map, k):
+    metrics.update(document_metrics_for_rows(subset, chunk_map, k))
+    return metrics
+
+
+def summarize_rows(rows, k, chunk_map):
     miss_rank = k + 1
     per_use_case = {}
     for use_case in USE_CASE_ORDER:
@@ -208,11 +297,14 @@ def summarize_rows(rows, k):
         if subset:
             metrics = lib.summarize_ranks([row["rank"] for row in subset], miss_rank)
             metrics["use_case"] = use_case
+            add_doc_metrics(metrics, subset, chunk_map, k)
             per_use_case[use_case] = metrics
     for row in rows:
         if row["use_case"] not in per_use_case:
-            metrics = lib.summarize_ranks([r["rank"] for r in rows if r["use_case"] == row["use_case"]], miss_rank)
+            subset = [r for r in rows if r["use_case"] == row["use_case"]]
+            metrics = lib.summarize_ranks([r["rank"] for r in subset], miss_rank)
             metrics["use_case"] = row["use_case"]
+            add_doc_metrics(metrics, subset, chunk_map, k)
             per_use_case[row["use_case"]] = metrics
     single_rows = [row for row in rows if row.get("split") != "cross_domain"]
     cross_rows = [row for row in rows if row.get("split") == "cross_domain"]
@@ -220,12 +312,155 @@ def summarize_rows(rows, k):
     for qtype in sorted(set(row.get("type") or "unknown" for row in rows)):
         subset = [row for row in rows if (row.get("type") or "unknown") == qtype]
         by_type[qtype] = lib.summarize_ranks([row["rank"] for row in subset], miss_rank)
+    overall_single = add_doc_metrics(lib.summarize_ranks([row["rank"] for row in single_rows], miss_rank), single_rows, chunk_map, k)
+    overall_cross = add_doc_metrics(lib.summarize_ranks([row["rank"] for row in cross_rows], miss_rank), cross_rows, chunk_map, k)
+    overall_all = add_doc_metrics(lib.summarize_ranks([row["rank"] for row in rows], miss_rank), rows, chunk_map, k)
     return {
         "per_use_case": per_use_case,
-        "overall_single_domain": lib.summarize_ranks([row["rank"] for row in single_rows], miss_rank),
-        "overall_cross_domain": lib.summarize_ranks([row["rank"] for row in cross_rows], miss_rank),
-        "overall_all": lib.summarize_ranks([row["rank"] for row in rows], miss_rank),
+        "overall_single_domain": overall_single,
+        "overall_cross_domain": overall_cross,
+        "overall_all": overall_all,
         "by_question_type": by_type,
+    }
+
+
+def summarize_exception_rows(rows, k, chunk_map):
+    miss_rank = k + 1
+    per_use_case = {}
+    for use_case in sorted(set(row["use_case"] for row in rows)):
+        subset = [row for row in rows if row["use_case"] == use_case]
+        per_use_case[use_case] = summarize_exception_group(subset, chunk_map, k, miss_rank)
+        per_use_case[use_case]["use_case"] = use_case
+    return {
+        "per_use_case": per_use_case,
+        "overall": summarize_exception_group(rows, chunk_map, k, miss_rank),
+    }
+
+
+def summarize_exception_group(rows, chunk_map, k, miss_rank):
+    exception_rank = [row["exception_rank"] for row in rows]
+    rule_rank = [row["rule_rank"] for row in rows]
+    both_rank = [row["both_rank"] for row in rows]
+    exception_metrics = lib.summarize_ranks(exception_rank, miss_rank)
+    rule_metrics = lib.summarize_ranks(rule_rank, miss_rank)
+    both_metrics = lib.summarize_ranks(both_rank, miss_rank)
+    doc_metrics = document_metrics_for_rows(rows, chunk_map, k)
+    return {
+        "n": len(rows),
+        "exception": exception_metrics,
+        "rule": rule_metrics,
+        "both": both_metrics,
+        "doc_hit_at_1": doc_metrics["doc_hit_at_1"],
+        "mean_docs_to_answer": doc_metrics["mean_docs_to_answer"],
+        "mean_distinct_docs_top_k": doc_metrics["mean_distinct_docs_top_k"],
+        "exception_recall@5": exception_metrics["recall@5"],
+        "rule_recall@5": rule_metrics["recall@5"],
+        "both_recall@5": both_metrics["recall@5"],
+    }
+
+
+def classify_exception_causes(rows, questions, store_data, k):
+    """Classify graph misses on the exception split.
+
+    A graph miss means the exception chunk (the answer chunk) is not in top k.
+    Causes are mutually exclusive and checked in this order:
+      c: qualifier sits in the same chunk as the rule (rule_chunk == exception_chunk),
+         so no relation is needed;
+      b: the rule chunk was never a top hit (not in top k in this mode);
+      a: no relation/path extracted between a node in the rule chunk and an edge
+         in the exception chunk (no graph path from the rule chunk to the
+         exception chunk);
+      other: a relation exists but the chunk still was not retrieved.
+    """
+    question_map = {q["question_id"]: q for q in questions}
+    nodes = store_data.get("nodes", {})
+    edges = store_data.get("edges", {})
+    adjacency = {}
+    exception_edges = {}
+    for edge in edges.values():
+        source = edge.get("source")
+        target = edge.get("target")
+        if source is None or target is None:
+            continue
+        adjacency.setdefault(source, set()).add(target)
+        adjacency.setdefault(target, set()).add(source)
+        for chunk_id in edge.get("chunks", []) or []:
+            exception_edges.setdefault(chunk_id, []).append(edge)
+    chunk_nodes = {}
+    for node_id, node in nodes.items():
+        for chunk_id in node.get("chunks", []) or []:
+            chunk_nodes.setdefault(chunk_id, set()).add(node_id)
+
+    counts = {
+        "a_no_relation_between_chunks": 0,
+        "b_rule_chunk_never_top_hit": 0,
+        "c_qualifier_in_same_chunk": 0,
+        "other_relation_exists_but_not_retrieved": 0,
+    }
+    breakdown = []
+    for row in rows:
+        if row.get("exception_rank", 0) != 0:
+            continue
+        question = question_map.get(row["question_id"], {})
+        rule_id = question.get("rule_chunk_id")
+        exception_id = question.get("exception_chunk_id")
+        relation_exists = False
+        if rule_id == exception_id:
+            cause = "c_qualifier_in_same_chunk"
+        elif row.get("rule_rank", 0) == 0:
+            cause = "b_rule_chunk_never_top_hit"
+        else:
+            rule_nodes = set(chunk_nodes.get(rule_id, set()))
+            exc_edges = exception_edges.get(exception_id, []) or []
+            if rule_nodes and exc_edges:
+                reachable = set(rule_nodes)
+                frontier = set(rule_nodes)
+                for _ in range(2):
+                    nxt = set()
+                    for node_id in frontier:
+                        for neighbour in adjacency.get(node_id, ()):
+                            if neighbour not in reachable:
+                                nxt.add(neighbour)
+                    reachable |= nxt
+                    frontier = nxt
+                for edge in exc_edges:
+                    if edge.get("source") in reachable or edge.get("target") in reachable:
+                        relation_exists = True
+                        break
+            if relation_exists:
+                cause = "other_relation_exists_but_not_retrieved"
+            else:
+                cause = "a_no_relation_between_chunks"
+        counts[cause] = counts.get(cause, 0) + 1
+        breakdown.append({
+            "question_id": row["question_id"],
+            "use_case": row.get("use_case"),
+            "type": row.get("type"),
+            "rule_chunk_id": rule_id,
+            "exception_chunk_id": exception_id,
+            "rule_rank": row.get("rule_rank", 0),
+            "exception_rank": row.get("exception_rank", 0),
+            "both_rank": row.get("both_rank", 0),
+            "cause": cause,
+            "relation_exists": relation_exists,
+            "seeds": row.get("seeds", []),
+            "retrieved": row.get("retrieved", []),
+        })
+    rule_with_nodes = sum(1 for q in questions if chunk_nodes.get(q.get("rule_chunk_id")))
+    rule_with_edges = sum(1 for q in questions if exception_edges.get(q.get("rule_chunk_id")))
+    exc_with_nodes = sum(1 for q in questions if chunk_nodes.get(q.get("exception_chunk_id")))
+    exc_with_edges = sum(1 for q in questions if exception_edges.get(q.get("exception_chunk_id")))
+    return {
+        "miss_definition": "exception chunk not in top k in Go graph mode",
+        "misses": len(breakdown),
+        "counts": counts,
+        "breakdown": breakdown,
+        "chunk_graph_stats": {
+            "rule_chunks_with_nodes": rule_with_nodes,
+            "rule_chunks_with_edges": rule_with_edges,
+            "exception_chunks_with_nodes": exc_with_nodes,
+            "exception_chunks_with_edges": exc_with_edges,
+        },
     }
 
 
@@ -255,7 +490,7 @@ def main():
     for mode in MODES:
         print("running mode: %s" % mode["id"])
         rows, perf = score_mode(mode, questions, chunk_map, store_path, index_path, args.k)
-        summary = summarize_rows(rows, args.k)
+        summary = summarize_rows(rows, args.k, chunk_map)
         summary["performance"] = perf
         summary["label"] = mode["label"]
         summary["rows"] = rows
@@ -267,6 +502,51 @@ def main():
             summary["overall_all"]["recall@1"], summary["overall_all"]["recall@3"],
             summary["overall_all"]["recall@5"], summary["overall_all"]["mrr"],
         ))
+
+    exception_data = None
+    exception_questions = lib.load_exception_questions()
+    if exception_questions:
+        extra_map, extra_ordered = lib.load_exception_chunks()
+        exception_store_path, exception_index_path, exception_stats, _ = build_store.build_exception_store()
+        combined_chunk_map = dict(chunk_map)
+        combined_chunk_map.update(extra_map)
+        print("exception split: %d questions, +%d chunks, store stats %s" % (
+            len(exception_questions), len(extra_ordered), exception_stats
+        ))
+        exception_modes = {}
+        for mode in MODES:
+            print("running exception mode: %s" % mode["id"])
+            rows, perf = score_mode(
+                mode, exception_questions, combined_chunk_map, exception_store_path, exception_index_path, args.k
+            )
+            summary = summarize_exception_rows(rows, args.k, combined_chunk_map)
+            summary["performance"] = perf
+            summary["label"] = mode["label"]
+            summary["rows"] = rows
+            exception_modes[mode["id"]] = summary
+            print("  exception done in %.2fs, %.2f ms/question, exception R@5=%.3f, both R@5=%.3f, rule R@5=%.3f" % (
+                perf["total_seconds"], perf["mean_ms"],
+                summary["overall"]["exception_recall@5"], summary["overall"]["both_recall@5"],
+                summary["overall"]["rule_recall@5"],
+            ))
+        with open(exception_store_path, "r", encoding="utf-8") as handle:
+            exception_store = json.load(handle)
+        causes = classify_exception_causes(
+            exception_modes["go_graph"]["rows"], exception_questions, exception_store, args.k
+        )
+        exception_meta = load_meta(lib.EXCEPTION_META_PATH)
+        exception_data = {
+            "questions_total": len(exception_questions),
+            "chunks": len(extra_ordered),
+            "store_stats": exception_stats,
+            "meta": exception_meta,
+            "modes": {
+                mode_id: {key: value for key, value in data.items() if key not in ("rows",)}
+                for mode_id, data in exception_modes.items()
+            },
+            "rows_by_mode": {mode_id: data["rows"] for mode_id, data in exception_modes.items()},
+            "causes": causes,
+        }
 
     first_mode = MODES[0]["id"]
     manifest = lib.load_manifest()
@@ -306,6 +586,7 @@ def main():
         "question_prompt_tokens": question_meta.get("prompt_tokens"),
         "question_completion_tokens": question_meta.get("completion_tokens"),
         "questions_total": len(questions),
+        "exception": exception_data,
         "modes": {
             mode_id: {key: value for key, value in data.items() if key != "rows"}
             for mode_id, data in mode_results.items()
@@ -327,7 +608,10 @@ def main():
 
     write_markdown(
         report, manifest, low_text_docs, chunker_counts, mode_results,
-        cross_breakdown, academic_misses, chunk_meta, question_meta
+        cross_breakdown, academic_misses, chunk_meta, question_meta,
+        exception_data=exception_data, exception_rows=(
+            exception_modes if exception_data else None
+        ), exception_questions=exception_questions
     )
     print_table(mode_results)
     print("report: %s" % args.out)
@@ -431,7 +715,116 @@ def build_academic_misses(questions, mode_results, chunk_map, manifest):
     return misses
 
 
-def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results, cross_breakdown, academic_misses, chunk_meta, question_meta):
+def append_exception_markdown(lines, report, exception_data, exception_rows, exception_questions):
+    meta = exception_data.get("meta", {})
+    modes = exception_data["modes"]
+    lines.append("## Exception and limitation split (%d questions, all shown)" % exception_data["questions_total"])
+    lines.append("")
+    lines.append("Mined offline from the full extracted text of the same 32 PDFs (the first-pass 5,000-char chunks had qualifiers in only 7 use cases). The split has %d questions across %d use cases (%d exception, %d limitation). Rule and exception spans are new chunks outside the first-pass chunk spans; the exception store has the original %d chunks plus %d rule/exception chunks. Each question quotes the rule sentence, so BM25 top-1 is the rule chunk and the exception chunk is outside the keyword top-5 by selection. Selection used keyword retrieval only, never graph results. `exception rank` uses the strict answer-chunk hit (same id, char overlap, or ground-truth text in the retrieved chunk), not any same-document chunk." % (
+        exception_data["questions_total"], meta.get("use_cases", 0),
+        meta.get("type_counts", {}).get("exception", 0), meta.get("type_counts", {}).get("limitation", 0),
+        report["chunks"], exception_data["chunks"],
+    ))
+    lines.append("")
+    lines.append("### Exception split: keyword vs graph")
+    lines.append("")
+    lines.append("| Mode | n | R@1 | R@3 | R@5 | MRR | rule R@5 | both rule+exception R@5 | exception chunk retrieved (top5) | doc hit@1 | mean docs to answer | mean distinct docs top5 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for mode in MODES:
+        mode_id = mode["id"]
+        overall = modes[mode_id]["overall"]
+        exc = overall["exception"]
+        lines.append("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %d/%d (%.3f) | %.3f | %.3f | %.3f |" % (
+            mode["label"], overall["n"], exc["recall@1"], exc["recall@3"], exc["recall@5"],
+            exc["mrr"], overall["rule_recall@5"], overall["both_recall@5"],
+            exc.get("hits", 0), overall["n"], overall["exception_recall@5"],
+            overall["doc_hit_at_1"], overall["mean_docs_to_answer"], overall["mean_distinct_docs_top_k"],
+        ))
+    lines.append("")
+    kw = modes["go_bm25_no_graph"]["overall"]
+    go = modes["go_graph"]["overall"]
+    py = modes["python_graph"]["overall"]
+    pkw = modes["python_no_graph"]["overall"]
+    lines.append("Plain result: on Go, keyword-only BM25 gets the exception chunk into top-5 for %d/%d questions (recall@5 %.3f); graph on gets %d/%d (recall@5 %.3f). On Python v0.1, no-graph gets %d/%d (%.3f) and graph on gets %d/%d (%.3f). Graph gain over the keyword baseline in the same runtime: Go %+.3f, Python %+.3f." % (
+        kw["exception"].get("hits", 0), kw["n"], kw["exception_recall@5"],
+        go["exception"].get("hits", 0), go["n"], go["exception_recall@5"],
+        pkw["exception"].get("hits", 0), pkw["n"], pkw["exception_recall@5"],
+        py["exception"].get("hits", 0), py["n"], py["exception_recall@5"],
+        go["exception_recall@5"] - kw["exception_recall@5"],
+        py["exception_recall@5"] - pkw["exception_recall@5"],
+    ))
+    lines.append("")
+    lines.append("### Exception split per use case (requested three modes)")
+    lines.append("")
+    lines.append("| Mode | Use case | n | exception R@5 | both rule+exception R@5 | doc hit@1 | mean docs to answer | mean distinct docs top5 |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for mode_id in ("go_bm25_no_graph", "go_graph", "python_graph"):
+        mode_label = modes[mode_id]["label"]
+        for use_case in sorted(modes[mode_id]["per_use_case"]):
+            item = modes[mode_id]["per_use_case"][use_case]
+            lines.append("| %s | %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
+                mode_label, use_case, item["n"], item["exception"]["recall@5"], item["both"]["recall@5"],
+                item["doc_hit_at_1"], item["mean_docs_to_answer"], item["mean_distinct_docs_top_k"],
+            ))
+    lines.append("")
+    lines.append("### Exception split: graph-miss causes")
+    lines.append("")
+    causes = exception_data.get("causes") or {}
+    counts = causes.get("counts", {})
+    cause_breakdown = causes.get("breakdown", [])
+    cause_labels = {
+        "a_no_relation_between_chunks": "(a) no relation extracted between the two chunks",
+        "b_rule_chunk_never_top_hit": "(b) rule chunk was never a top hit (not in top 5)",
+        "c_qualifier_in_same_chunk": "(c) qualifier sits inside one chunk (same rule/exception chunk), so no relation is needed",
+        "other_relation_exists_but_not_retrieved": "other: relation exists but chunk was not retrieved",
+    }
+    lines.append("Definition of a graph miss: exception chunk not in top 5 in Go graph mode (%d misses). Cause order: same-chunk first, then rule chunk not in top 5, then graph relation/path check." % causes.get("misses", 0))
+    stats = causes.get("chunk_graph_stats", {})
+    if stats:
+        lines.append("Graph extraction on the 40 rule chunks and 40 exception chunks: rule chunks with entity nodes %d, with relation edges %d; exception chunks with entity nodes %d, with relation edges %d. A chunk enters graph evidence only through an edge on a focus path, so zero exception-chunk edges means the graph cannot add any answer chunk here." % (
+            stats.get("rule_chunks_with_nodes", 0), stats.get("rule_chunks_with_edges", 0),
+            stats.get("exception_chunks_with_nodes", 0), stats.get("exception_chunks_with_edges", 0),
+        ))
+    lines.append("")
+    lines.append("| Cause | Count | Question IDs |")
+    lines.append("|---|---|---|")
+    for key in ("a_no_relation_between_chunks", "b_rule_chunk_never_top_hit", "c_qualifier_in_same_chunk", "other_relation_exists_but_not_retrieved"):
+        ids = [item["question_id"] for item in cause_breakdown if item.get("cause") == key]
+        lines.append("| %s | %d | %s |" % (cause_labels[key], counts.get(key, 0), ", ".join(ids)))
+    lines.append("")
+    cause_map = {item["question_id"]: item["cause"] for item in cause_breakdown}
+    rows_by_mode = exception_data["rows_by_mode"]
+    lines.append("### Exception split: all %d questions and per-mode ranks (rule rank / exception rank)" % len(exception_questions))
+    lines.append("")
+    lines.append("| ID | Type | Use case | Qualifier | Question | Rule chunk | Exception chunk | Ground truth | BM25 rule/exc | Graph rule/exc | Py graph rule/exc | Exc retrieved BM25/Graph/Py | Graph miss cause |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for question in exception_questions:
+        qid = question["question_id"]
+        cells = []
+        retrieved_flags = []
+        for mode_id in ("go_bm25_no_graph", "go_graph", "python_graph"):
+            row = next((r for r in rows_by_mode[mode_id] if r["question_id"] == qid), None)
+            if row is None:
+                cells.append("-")
+                retrieved_flags.append("-")
+            else:
+                cells.append("%d/%d" % (row.get("rule_rank", 0), row.get("exception_rank", 0)))
+                retrieved_flags.append("yes" if row.get("exception_rank", 0) > 0 else "no")
+        graph_row = next((r for r in rows_by_mode["go_graph"] if r["question_id"] == qid), None)
+        if graph_row is None or graph_row.get("exception_rank", 0) > 0:
+            cause_text = "hit"
+        else:
+            cause_text = cause_map.get(qid, "other")
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            qid, question.get("type", ""), question.get("use_case", ""), question.get("qualifier", ""),
+            question.get("question", "").replace("|", "/"), question.get("rule_chunk_id", ""),
+            question.get("exception_chunk_id", ""), question.get("ground_truth", "").replace("|", "/"),
+            cells[0], cells[1], cells[2], "/".join(retrieved_flags), cause_text,
+        ))
+    lines.append("")
+
+
+def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results, cross_breakdown, academic_misses, chunk_meta, question_meta, exception_data=None, exception_rows=None, exception_questions=None):
     lines = []
     lines.append("# Cross-domain PDF retrieval benchmark: results")
     lines.append("")
@@ -466,11 +859,18 @@ def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results
         mode_results["go_graph"]["overall_cross_domain"]["n"],
         question_meta.get("llm_questions", "?"), question_meta.get("fallback_questions", "?"),
     ))
+    if exception_data:
+        lines.append("- Exception/limitation split: %d questions across %d use cases (%d exception, %d limitation), mined offline from full extracted text; %d extra rule/exception chunks added to the exception store. Original 300 questions still run on the original %d chunks." % (
+            exception_data["questions_total"], exception_data["meta"].get("use_cases", 0),
+            exception_data["meta"].get("type_counts", {}).get("exception", 0),
+            exception_data["meta"].get("type_counts", {}).get("limitation", 0),
+            exception_data["chunks"], report["chunks"],
+        ))
     lines.append("- Retrieval top k=%d, final ranked evidence list per question." % report["k"])
     lines.append("")
     lines.append("## Harness change this turn")
     lines.append("")
-    lines.append("The previous run used only Python `ask --no-graph`. This run builds the tinyrag graph from the same benchmark chunks (offline extractor) and builds the Go binary index, then runs the same 300 questions in the modes below. `python_no_graph` is kept as the previous baseline.")
+    lines.append("This run adds (1) the exception/limitation split mined offline from full extracted text and (2) document-level metrics next to chunk metrics. The 300 original questions still run on the original 162 chunks in the same four modes (`python_no_graph` remains the previous baseline). The 40 exception questions run on the original 162 chunks plus 80 mined rule/exception chunks, in the same modes.")
     lines.append("")
     lines.append("## Modes, time and memory")
     lines.append("")
@@ -485,10 +885,24 @@ def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results
     lines.append("")
     lines.append("Peak RSS is the largest single `ask` process memory (Go binary mapped index or Python process), measured with `wait4` rusage for each query. Total time includes process start per query. Timing was on the same box and same run.")
     lines.append("")
+    if exception_data:
+        lines.append("Exception split time and memory:")
+        lines.append("")
+        lines.append("| Mode | Questions | Total time (s) | Mean ms/question | Peak RSS per query (MB) |")
+        lines.append("|---|---|---|---|---|")
+        for mode in MODES:
+            data = exception_data["modes"][mode["id"]]
+            perf = data["performance"]
+            lines.append("| %s | %d | %.2f | %.2f | %.2f |" % (
+                data["label"], exception_data["questions_total"], perf["total_seconds"], perf["mean_ms"], perf["peak_rss_mb"]
+            ))
+        lines.append("")
     lines.append("## Overall by mode")
     lines.append("")
-    lines.append("| Mode | Scope | n | recall@1 | recall@3 | recall@5 | MRR | mean rank of first correct chunk |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("Document metrics: `doc hit@1` = top-1 retrieved chunk is from a labelled document; `mean docs to answer` = mean number of distinct documents among retrieved top-k chunks up to and including the first full hit (a miss counts all distinct documents in top-k); `mean distinct docs top5` = mean distinct documents in the retrieved top-5.")
+    lines.append("")
+    lines.append("| Mode | Scope | n | recall@1 | recall@3 | recall@5 | MRR | mean rank of first correct chunk | doc hit@1 | mean docs to answer | mean distinct docs top5 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for mode_id in [m["id"] for m in MODES]:
         data = report["modes"][mode_id]
         for scope_key, scope_label in (
@@ -497,28 +911,31 @@ def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results
             ("overall_cross_domain", "Cross-domain"),
         ):
             m = data[scope_key]
-            lines.append("| %s | %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
+            lines.append("| %s | %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
                 data["label"], scope_label, m["n"], m["recall@1"], m["recall@3"],
-                m["recall@5"], m["mrr"], m["mean_first_rank"]
+                m["recall@5"], m["mrr"], m["mean_first_rank"],
+                m.get("doc_hit_at_1", 0.0), m.get("mean_docs_to_answer", 0.0), m.get("mean_distinct_docs_top_k", 0.0)
             ))
     lines.append("")
     for mode_id in [m["id"] for m in MODES]:
         data = report["modes"][mode_id]
         lines.append("### Per use case: %s" % data["label"])
         lines.append("")
-        lines.append("| Use case | n | recall@1 | recall@3 | recall@5 | MRR | mean rank of first correct chunk |")
-        lines.append("|---|---|---|---|---|---|---|")
+        lines.append("| Use case | n | recall@1 | recall@3 | recall@5 | MRR | mean rank of first correct chunk | doc hit@1 | mean docs to answer | mean distinct docs top5 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for use_case in USE_CASE_ORDER:
             if use_case in data["per_use_case"]:
                 m = data["per_use_case"][use_case]
-                lines.append("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
-                    use_case, m["n"], m["recall@1"], m["recall@3"], m["recall@5"], m["mrr"], m["mean_first_rank"]
+                lines.append("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
+                    use_case, m["n"], m["recall@1"], m["recall@3"], m["recall@5"], m["mrr"], m["mean_first_rank"],
+                    m.get("doc_hit_at_1", 0.0), m.get("mean_docs_to_answer", 0.0), m.get("mean_distinct_docs_top_k", 0.0)
                 ))
         for use_case in sorted(data["per_use_case"]):
             if use_case not in USE_CASE_ORDER:
                 m = data["per_use_case"][use_case]
-                lines.append("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
-                    use_case, m["n"], m["recall@1"], m["recall@3"], m["recall@5"], m["mrr"], m["mean_first_rank"]
+                lines.append("| %s | %d | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f | %.3f |" % (
+                    use_case, m["n"], m["recall@1"], m["recall@3"], m["recall@5"], m["mrr"], m["mean_first_rank"],
+                    m.get("doc_hit_at_1", 0.0), m.get("mean_docs_to_answer", 0.0), m.get("mean_distinct_docs_top_k", 0.0)
                 ))
         lines.append("")
     lines.append("Hit rule: a retrieved chunk hits a label when it has the same chunk id, or overlaps the labelled chunk's character span in the same document, or contains the labelled chunk's ground-truth span. For a cross-domain question, both labelled chunks must be hit in the top k; its first-correct rank is the later of the two labels' first ranks. A miss counts as rank %d for mean first rank." % (report["k"] + 1))
@@ -563,6 +980,8 @@ def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results
     lines.append("")
     lines.append("Next task (bigger change, not done here): (1) regenerate cross-domain questions from real facts inside pairs of chunks (no template use_case words), and (2) improve graph building with LLM entity/relation extraction or cross-document entity linking, then rerun this harness. Scoring a chunk on a path between two matched entities only helps after such paths exist.")
     lines.append("")
+    if exception_data:
+        append_exception_markdown(lines, report, exception_data, exception_rows, exception_questions)
     lines.append("## Academic papers: worst misses (graph-on Go mode order)")
     lines.append("")
     if academic_misses:
@@ -582,6 +1001,16 @@ def write_markdown(report, manifest, low_text_docs, chunker_counts, mode_results
     lines.append("")
     lines.append("## Where it is weak")
     lines.append("")
+    if exception_data:
+        for mode in MODES:
+            if mode["id"] not in ("go_bm25_no_graph", "go_graph", "python_graph"):
+                continue
+            overall = exception_data["modes"][mode["id"]]["overall"]
+            lines.append("- **exception_limitation split** / %s: exception-chunk recall@5 is %.3f (%d of %d), both rule+exception recall@5 is %.3f, keyword top-hit rule chunk baseline." % (
+                mode["label"], overall["exception_recall@5"],
+                exception_data["modes"][mode["id"]]["overall"]["exception"].get("hits", 0),
+                overall["n"], overall["both_recall@5"],
+            ))
     weak_any = False
     for use_case in USE_CASE_ORDER:
         for mode_id in [m["id"] for m in MODES]:

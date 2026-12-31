@@ -4,11 +4,13 @@ This folder holds a public-PDF retrieval benchmark that proves how well tinyrag
 pulls the right chunk from many unrelated domains. It uses 11 use cases and
 32 official PDFs, chunks them on meaning with an LLM, writes verified ground
 truth per chunk, makes realistic user questions, and scores tinyrag's retriever
-in graph and no-graph modes.
+in graph and no-graph modes. It also has an offline-mined exception/limitation
+split and document-level metrics next to chunk metrics.
 
 ## What is committed and what is not
 
 Committed: `scripts/`, `manifest.json`, `chunks/`, `questions.jsonl`,
+`exception_chunks.jsonl`, `exception_questions.jsonl`, `exception_meta.json`,
 `results.json`, `RESULTS.md`, `chunk_meta.json`, `question_meta.json`,
 `tests/`, `README.md`.
 
@@ -44,15 +46,24 @@ missing, `fetch_pdfs.py --adopt-existing` writes the manifest from them.
   cases). Writes `questions.jsonl` with chunk-id labels.
 - `scripts/build_store.py` - puts the benchmark chunks verbatim into a tinyrag
   store JSON, builds the graph with tinyrag's offline extractor, and builds the
-  Go binary index.
-- `scripts/eval_retrieval.py` - runs the same questions in four modes: Go BM25
-  only (`--no-graph`, control), Go graph on, Python v0.1 graph on, and Python
-  v0.1 no-graph (previous baseline). Scores recall@1, recall@3, recall@5, MRR and
-  mean rank of the first correct chunk per use case and overall; records total
-  time, mean ms/question and peak RSS per query; writes cross-domain breakdown,
-  worst academic misses and `RESULTS.md` plus `results.json`.
-- `tests/test_pdf_domains.py` - unit tests for manifest round trip, chunk-id
-  linking, hit rule and metrics with synthetic fixtures.
+  Go binary index. For the exception split it builds a second store/index from
+  the original 162 chunks plus the exception/rule chunks.
+- `scripts/make_exception_questions.py` - offline qualifier miner over the full
+  extracted text. Builds 40 exception/limitation questions across 9 use cases
+  (more than 8 required): each question quotes a rule sentence, has a rule chunk
+  and a separate exception chunk holding a verified ground-truth sentence, and
+  is selected only when BM25 top-1 is the rule chunk and the exception chunk is
+  outside top 5. Selection never looks at graph results. Writes
+  `exception_questions.jsonl`, `exception_chunks.jsonl`, `exception_meta.json`.
+- `scripts/eval_retrieval.py` - runs the same 300 questions in four modes: Go
+  BM25 only (`--no-graph`, control), Go graph on, Python v0.1 graph on, and
+  Python v0.1 no-graph (previous baseline). Scores recall@1, recall@3, recall@5,
+  MRR and mean rank of the first correct chunk per use case and overall; adds
+  document metrics (top-1 right document, mean distinct documents to answer,
+  mean distinct documents in top 5); records total time, mean ms/question and
+  peak RSS per query; writes cross-domain breakdown, worst academic misses,
+  the exception/limitation split, graph-miss cause counts, `results.json` and
+  `RESULTS.md`.
 - `RESULTS.md` - the honest report. Every question stays in the scores.
 
 ## One command to rerun end to end
@@ -83,6 +94,10 @@ python3 eval/pdf-domains/scripts/eval_retrieval.py
 chunks/questions, then scores the four modes and rewrites `results.json` and
 `RESULTS.md`.
 
+`scripts/run_all.sh` calls `make_exception_questions.py` before "eval_retrieval.py". The exception split can also be rebuilt offline with
+`python3 eval/pdf-domains/scripts/make_exception_questions.py` (needs `text/`
+extracted and the Go binary).
+
 Useful environment variables:
 
 - `PDFDOMAINS_LLM_MODEL` - NVIDIA/pi model id (default `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`).
@@ -104,5 +119,15 @@ python3 -m unittest discover -s eval/pdf-domains/tests -v
   cheap. The rest of long PDFs is not indexed; a second pass must index full
   documents. Full page counts are in `manifest.json`.
 - `RESULTS.md` lists every use case under 0.8 recall@5, every swap/reason, the
-  chunker/model names, date and manifest hash, the cross-domain breakdown and the
-  worst academic misses.
+  chunker/model names, date and manifest hash, the cross-domain breakdown, the
+  worst academic misses and the full exception/limitation split (all 40
+  questions with ranks and graph-miss causes).
+- **Exception split limit:** the first-pass 5,000-char chunks had qualifier
+  spans in only 7 use cases, so the exception split mines the full extracted
+  text and adds 80 rule/exception chunks outside the first-pass spans. The 300
+  original questions still run on the original 162 chunks; the exception
+  questions run on the combined 242-chunk store. This is a special split, not
+  the full-document second pass.
+- **Hit rule for the exception split:** strict answer-chunk hit (same id, char
+  overlap, or ground-truth text in retrieved chunk), not any same-document chunk.
+  `both` also requires the rule chunk in top 5.

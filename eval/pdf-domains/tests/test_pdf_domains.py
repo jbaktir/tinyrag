@@ -156,6 +156,45 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(per_label, [2])
 
 
+class TestDocumentMetrics(unittest.TestCase):
+    def test_document_metrics(self):
+        import eval_retrieval
+        chunk_map = {
+            "a#0000": {"chunk_id": "a#0000", "doc_id": "a", "char_start": 0, "char_end": 10, "text": "alpha"},
+            "a#0001": {"chunk_id": "a#0001", "doc_id": "a", "char_start": 20, "char_end": 30, "text": "beta"},
+            "b#0000": {"chunk_id": "b#0000", "doc_id": "b", "char_start": 0, "char_end": 10, "text": "gamma"},
+        }
+        rows = [
+            {"labels": ["a#0001"], "retrieved": ["a#0000", "a#0001"], "rank": 2},
+            {"labels": ["a#0001"], "retrieved": ["b#0000", "a#0000", "a#0001"], "rank": 3},
+            {"labels": ["a#0001"], "retrieved": ["b#0000"], "rank": 0},
+        ]
+        metrics = eval_retrieval.document_metrics_for_rows(rows, chunk_map, 5)
+        self.assertAlmostEqual(metrics["doc_hit_at_1"], 1.0 / 3.0)
+        self.assertAlmostEqual(metrics["mean_docs_to_answer"], (1 + 2 + 1) / 3.0)
+        self.assertAlmostEqual(metrics["mean_distinct_docs_top_k"], (1 + 2 + 1) / 3.0)
+
+
+class TestExceptionSplit(unittest.TestCase):
+    def test_exception_questions_link_and_verify(self):
+        questions = lib.load_exception_questions()
+        chunks, ordered = lib.load_exception_chunks()
+        if not questions:
+            self.skipTest("exception split not built")
+        self.assertEqual(len(questions), 40)
+        self.assertGreaterEqual(len(set(q["use_case"] for q in questions)), 8)
+        for question in questions:
+            self.assertIn(question["type"], ("exception", "limitation"))
+            self.assertIn(question["rule_chunk_id"], chunks)
+            self.assertIn(question["exception_chunk_id"], chunks)
+            self.assertNotEqual(question["rule_chunk_id"], question["exception_chunk_id"])
+            chunk = chunks[question["exception_chunk_id"]]
+            self.assertIn(lib.normalize_ws(question["ground_truth"]), lib.normalize_ws(chunk["text"]))
+            self.assertIn(question["qualifier"], lib.normalize_ws(question["ground_truth"]))
+            self.assertEqual(chunks[question["exception_chunk_id"]].get("doc_id"), question["doc_id"])
+        self.assertGreaterEqual(len(ordered), 2 * len(questions))
+
+
 class TestJsonParse(unittest.TestCase):
     def test_extract_json_array_from_fenced_reply(self):
         reply = "```json\n[{\"blocks\": [0, 1], \"ground_truth\": \"A fact.\"}]\n```"

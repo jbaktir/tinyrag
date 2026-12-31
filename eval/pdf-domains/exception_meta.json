@@ -1,0 +1,35 @@
+{
+  "chunks": 80,
+  "qualifier_counts": {
+    "as amended": 1,
+    "does not apply": 1,
+    "except": 10,
+    "is defined as": 2,
+    "notwithstanding": 2,
+    "only if": 1,
+    "provided that": 1,
+    "see section": 3,
+    "subject to": 10,
+    "unless": 9
+  },
+  "questions": 40,
+  "selection": "BM25 top-1 is rule chunk and exception chunk is not in top-5; no graph results used for selection",
+  "source": "full extracted text; qualifiers mined offline; rule and exception chunks are new spans outside the first-pass chunk spans",
+  "target": 40,
+  "type_counts": {
+    "exception": 24,
+    "limitation": 16
+  },
+  "use_case_counts": {
+    "clinical_guidelines": 1,
+    "construction_engineering": 3,
+    "government_benefits": 6,
+    "insurance_claims": 6,
+    "legal_contracts": 6,
+    "standards_rfcs": 6,
+    "tax_guidance": 3,
+    "technical_manuals": 6,
+    "workplace_safety": 3
+  },
+  "use_cases": 9
+}

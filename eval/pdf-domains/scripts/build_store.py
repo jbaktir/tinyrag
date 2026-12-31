@@ -25,6 +25,8 @@ from graphrag.graph import GraphStore
 
 STORE_PATH = os.path.join(lib.ROOT, "work", "tinyrag_store.json")
 GO_INDEX_PATH = os.path.join(lib.ROOT, "work", "graph.idx")
+EXCEPTION_STORE_PATH = os.path.join(lib.ROOT, "work", "exception_store.json")
+EXCEPTION_INDEX_PATH = os.path.join(lib.ROOT, "work", "exception_graph.idx")
 GO_BINARY = os.path.join(ROOT_REPO, "dist", "tinyrag")
 
 
@@ -64,8 +66,15 @@ def build_entities_for_chunk(chunk):
     return list(entity_map.values()), relations
 
 
-def build_store():
+def build_store(extra_chunks=None, store_path=None, index_path=None):
+    extra_chunks = extra_chunks or []
     chunk_map, ordered = lib.load_all_chunks()
+    for chunk in extra_chunks:
+        if chunk["chunk_id"] in chunk_map:
+            raise ValueError("extra chunk id collides with base chunk: %s" % chunk["chunk_id"])
+        chunk_map[chunk["chunk_id"]] = chunk
+        ordered.append(chunk)
+    store_path = store_path or STORE_PATH
     documents = {}
     doc_entities = {}
     doc_relations = {}
@@ -116,27 +125,29 @@ def build_store():
     }
     graph = GraphStore(data=store)
     graph.recompute()
-    os.makedirs(os.path.dirname(STORE_PATH), exist_ok=True)
-    tmp = STORE_PATH + ".tmp"
+    os.makedirs(os.path.dirname(store_path), exist_ok=True)
+    tmp = store_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(store, handle, indent=2, sort_keys=True, ensure_ascii=False)
         handle.write("\n")
-    os.replace(tmp, STORE_PATH)
+    os.replace(tmp, store_path)
     stats = {
         "documents": len(documents),
         "chunks": len(ordered),
         "nodes": len(store["nodes"]),
         "edges": len(store["edges"]),
     }
-    return STORE_PATH, stats
+    return store_path, stats
 
 
-def build_go_index():
+def build_go_index(store_path=None, index_path=None):
+    store_path = store_path or STORE_PATH
+    index_path = index_path or GO_INDEX_PATH
     if not os.path.exists(GO_BINARY):
         subprocess.run(["bash", os.path.join(ROOT_REPO, "scripts", "build.sh")], cwd=ROOT_REPO, check=True)
-    os.makedirs(os.path.dirname(GO_INDEX_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(index_path), exist_ok=True)
     proc = subprocess.run(
-        [GO_BINARY, "build", "--store", STORE_PATH, "--index", GO_INDEX_PATH],
+        [GO_BINARY, "build", "--store", store_path, "--index", index_path],
         cwd=ROOT_REPO,
         capture_output=True,
         text=True,
@@ -144,7 +155,17 @@ def build_go_index():
     )
     if proc.returncode != 0:
         raise RuntimeError("go build index failed: %s" % (proc.stderr or proc.stdout)[:300])
-    return GO_INDEX_PATH, proc.stdout.strip()
+    return index_path, proc.stdout.strip()
+
+
+def build_exception_store():
+    extra_map, extra_ordered = lib.load_exception_chunks()
+    del extra_map
+    store_path, stats = build_store(
+        extra_chunks=extra_ordered, store_path=EXCEPTION_STORE_PATH, index_path=EXCEPTION_INDEX_PATH
+    )
+    index_path, note = build_go_index(store_path=store_path, index_path=EXCEPTION_INDEX_PATH)
+    return store_path, index_path, stats, note
 
 
 if __name__ == "__main__":
