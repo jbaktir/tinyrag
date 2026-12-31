@@ -1,0 +1,9 @@
+{
+  "index": "data/graph.idx",
+  "mode": "offline",
+  "k_chunks": 4,
+  "hops": 2,
+  "max_chunks": 4,
+  "max_paths": 8,
+  "max_tokens": 120
+}

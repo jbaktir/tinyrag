@@ -6,10 +6,8 @@ package retrieve
 import (
 	"math"
 	"sort"
-	"strings"
 
 	"github.com/jbaktir/tinyrag/internal/index"
-	"github.com/jbaktir/tinyrag/internal/textutil"
 )
 
 // MaxFocusPaths is the maximum number of focus paths kept.
@@ -22,6 +20,8 @@ type Options struct {
 	MaxChunks int
 	MaxPaths  int
 	UseGraph  bool
+	// Scorer replaces the default BM25 scorer when set.
+	Scorer Scorer
 }
 
 // DefaultOptions matches the v0.1 budget for both graph and no-graph modes.
@@ -71,106 +71,6 @@ func round4(value float64) float64 {
 	return math.Round(value*10000) / 10000
 }
 
-// FindSeedNodes links query text to nodes by exact name/alias match, then by
-// name tokens. Returns node indexes and ids.
-func FindSeedNodes(view *index.View, query string, maxSeeds int) []uint32 {
-	queryLower := strings.ToLower(query)
-	queryTerms := textutil.ContentWords(query)
-	type scored struct {
-		score float64
-		node  uint32
-		id    string
-	}
-	items := []scored{}
-	for i := 0; i < view.NodeCount(); i++ {
-		node := uint32(i)
-		names := append([]string{view.NodeName(node)}, view.NodeAliases(node)...)
-		best := 0.0
-		for _, name := range names {
-			lowerName := strings.ToLower(name)
-			if textutil.HasPhrase(queryLower, lowerName) {
-				value := 1.0 + float64(textutil.RuneLen(name))/100.0
-				if value > best {
-					best = value
-				}
-			}
-		}
-		if best <= 0.0 {
-			nameTerms := textutil.ContentWords(view.NodeName(node))
-			if len(nameTerms) > 0 {
-				allMatch := true
-				for _, term := range nameTerms {
-					found := false
-					for _, qterm := range queryTerms {
-						if textutil.TermMatches(term, qterm) {
-							found = true
-							break
-						}
-					}
-					if !found {
-						allMatch = false
-						break
-					}
-				}
-				if allMatch {
-					best = 0.6
-				}
-			}
-		}
-		if best > 0.0 {
-			items = append(items, scored{best, node, view.NodeID(node)})
-		}
-	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].score != items[j].score {
-			return items[i].score > items[j].score
-		}
-		return items[i].id < items[j].id
-	})
-	if len(items) > maxSeeds {
-		items = items[:maxSeeds]
-	}
-	out := make([]uint32, len(items))
-	for i, item := range items {
-		out[i] = item.node
-	}
-	return out
-}
-
-// PathRelevance counts distinct query terms found in non-seed node names and
-// relation types.
-func PathRelevance(path index.Path, queryTerms []string) int {
-	tokens := []string{}
-	for _, name := range path.NodeNames {
-		if len(path.NodeNames) > 0 && name == path.NodeNames[0] {
-			continue
-		}
-		tokens = append(tokens, textutil.ContentWords(name)...)
-	}
-	for _, edge := range path.Edges {
-		for _, token := range strings.Split(strings.ToLower(edge.Type), "_") {
-			if token != "" {
-				tokens = append(tokens, token)
-			}
-		}
-	}
-	seen := map[string]bool{}
-	hits := 0
-	for _, term := range queryTerms {
-		if seen[term] {
-			continue
-		}
-		seen[term] = true
-		for _, token := range tokens {
-			if textutil.TermMatches(term, token) {
-				hits++
-				break
-			}
-		}
-	}
-	return hits
-}
-
 // Retrieve runs lexical search plus optional graph traversal.
 func Retrieve(view *index.View, query string, opts Options) Result {
 	result := Result{
@@ -179,7 +79,11 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 		Paths: []PathInfo{}, FocusPaths: []index.Path{}, Evidence: []Evidence{},
 	}
 	queryTerms := index.QueryTerms(query)
-	hits := view.BM25(queryTerms, opts.KChunks)
+	scorer := opts.Scorer
+	if scorer == nil {
+		scorer = BM25Scorer{}
+	}
+	hits := scorer.Score(view, queryTerms, opts.KChunks)
 	rawScores := map[string]float64{}
 	maxRaw := 0.0
 	if len(hits) > 0 {

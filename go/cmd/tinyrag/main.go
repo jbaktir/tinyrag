@@ -14,8 +14,10 @@ import (
 
 	"github.com/jbaktir/tinyrag/internal/answer"
 	"github.com/jbaktir/tinyrag/internal/community"
+	"github.com/jbaktir/tinyrag/internal/config"
 	"github.com/jbaktir/tinyrag/internal/eval"
 	"github.com/jbaktir/tinyrag/internal/export"
+	"github.com/jbaktir/tinyrag/internal/folderqa"
 	"github.com/jbaktir/tinyrag/internal/graph"
 	"github.com/jbaktir/tinyrag/internal/index"
 	"github.com/jbaktir/tinyrag/internal/llm"
@@ -24,8 +26,8 @@ import (
 	"github.com/jbaktir/tinyrag/internal/summarize"
 )
 
-// Version is the v0.2 Go runtime version.
-const Version = "0.2.0"
+// Version is the v0.3 Go runtime version.
+const Version = "0.3.0"
 
 const (
 	defaultStore   = "data/store.json"
@@ -149,6 +151,15 @@ func loadStoreOrFail(path string) *graph.Store {
 	return store
 }
 
+// loadConfig loads the optional config file and prints each warning once.
+func loadConfig(configPath string) config.Config {
+	cfg, warnings := config.Load(config.Path(configPath))
+	for _, warning := range warnings {
+		fmt.Fprintln(os.Stderr, "warning:", warning)
+	}
+	return cfg
+}
+
 func cmdIngest(args []string) {
 	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
 	storePath := fs.String("store", defaultStore, "store JSON path")
@@ -213,22 +224,34 @@ func cmdBuild(args []string) {
 	outDir := fs.String("out-dir", defaultExports, "export folder")
 	common := addCommon(fs)
 	parseArgs(fs, args)
-	store := loadStoreOrFail(*storePath)
+	// Stream only nodes and edges for communities, then only chunks, nodes and
+	// edges for the index. The full store is never decoded into memory.
+	store, err := graph.LoadForCommunities(*storePath)
+	if err != nil {
+		fail("read store %s: %v (run 'tinyrag ingest' first)", *storePath, err)
+	}
 	var seedPtr *int64
 	if *seed >= 0 {
 		seedPtr = seed
 	}
 	info := community.DetectCommunities(store, seedPtr, *resolution)
-	if err := store.Save(*storePath); err != nil {
-		fail("cannot save store: %v", err)
+	if err := graph.WriteCommunities(*storePath, store.Communities); err != nil {
+		fail("cannot save communities: %v", err)
 	}
-	header, size, err := index.BuildIndex(store, *indexPath)
+	input, err := graph.LoadForIndex(*storePath)
+	if err != nil {
+		fail("read store %s: %v", *storePath, err)
+	}
+	if len(input.Documents) == 0 {
+		fail("store is empty: %s (run 'tinyrag ingest' first)", *storePath)
+	}
+	header, size, err := index.BuildIndex(input, *indexPath)
 	if err != nil {
 		fail("cannot build index: %v", err)
 	}
 	var exportPath string
 	if *exportFormat != "" && *exportFormat != "none" {
-		path, err := export.ExportCypher(store, *outDir)
+		path, err := export.ExportCypher(input, *outDir)
 		if err != nil {
 			fail("export failed: %v", err)
 		}
@@ -265,7 +288,13 @@ func cmdIndex(args []string) {
 	outPath := fs.String("out", defaultIndex, "binary index output path")
 	common := addCommon(fs)
 	parseArgs(fs, args)
-	store := loadStoreOrFail(*storePath)
+	store, err := graph.LoadForIndex(*storePath)
+	if err != nil {
+		fail("read store %s: %v (run 'tinyrag ingest' first)", *storePath, err)
+	}
+	if len(store.Documents) == 0 {
+		fail("store is empty: %s (run 'tinyrag ingest' first)", *storePath)
+	}
 	header, size, err := index.BuildIndex(store, *outPath)
 	if err != nil {
 		fail("cannot build index: %v", err)
@@ -344,27 +373,53 @@ func printAnswer(result answer.Result, query string) {
 
 func cmdAsk(args []string) {
 	fs := flag.NewFlagSet("ask", flag.ExitOnError)
-	indexPath := fs.String("index", defaultIndex, "binary index path")
+	configPath := fs.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
+	indexPath := fs.String("index", "", "binary index path (default: config index, data/graph.idx)")
 	noGraph := fs.Bool("no-graph", false, "lexical-only baseline (no graph traversal)")
-	kChunks := fs.Int("k-chunks", 4, "lexical search hits")
-	maxChunks := fs.Int("chunks", 4, "max evidence chunks")
-	hops := fs.Int("hops", 2, "max graph traversal hops")
-	maxTokens := fs.Int("max-tokens", 120, "max tokens for an LLM answer")
+	kChunks := fs.Int("k-chunks", 0, "lexical search hits (default: config k_chunks, 4)")
+	maxChunks := fs.Int("chunks", 0, "max evidence chunks (default: config max_chunks, 4)")
+	hops := fs.Int("hops", -1, "max graph traversal hops (default: config hops, 2)")
+	maxTokens := fs.Int("max-tokens", 0, "max tokens for an LLM answer (default: config max_tokens, 120)")
 	common := addCommon(fs)
 	positional := parseArgs(fs, args)
 	if len(positional) == 0 {
 		fail("usage: tinyrag ask \"question\" [flags]")
 	}
 	question := positional[0]
-	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
+	cfg := loadConfig(*configPath)
+	index := *indexPath
+	if index == "" {
+		index = cfg.Index
+	}
+	k := *kChunks
+	if k <= 0 {
+		k = cfg.KChunks
+	}
+	chunks := *maxChunks
+	if chunks <= 0 {
+		chunks = cfg.MaxChunks
+	}
+	h := *hops
+	if h < 0 {
+		h = cfg.Hops
+	}
+	tokens := *maxTokens
+	if tokens <= 0 {
+		tokens = cfg.MaxTokens
+	}
+	modeInput := common.mode
+	if strings.TrimSpace(modeInput) == "" && strings.TrimSpace(os.Getenv("TINYRAG_MODE")) == "" {
+		modeInput = cfg.Mode
+	}
+	mode, client, note := prepareMode(modeInput, common.baseURL, common.model)
 	if !common.jsonOut {
 		fmt.Printf("mode: %s (%s)\n", mode, note)
 	}
-	view := openIndexOrFail(*indexPath)
+	view := openIndexOrFail(index)
 	defer view.Close()
 	opts := answer.DefaultOptions()
-	opts.Retrieve = retrieve.Options{KChunks: *kChunks, Hops: *hops, MaxChunks: *maxChunks, MaxPaths: 8, UseGraph: !*noGraph}
-	opts.MaxTokens = *maxTokens
+	opts.Retrieve = retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: !*noGraph}
+	opts.MaxTokens = tokens
 	result := answer.Question(view, question, mode, client, opts)
 	if common.jsonOut {
 		printJSON(result)
@@ -375,12 +430,13 @@ func cmdAsk(args []string) {
 
 func cmdEval(args []string) {
 	fs := flag.NewFlagSet("eval", flag.ExitOnError)
-	indexPath := fs.String("index", defaultIndex, "binary index path")
+	configPath := fs.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
+	indexPath := fs.String("index", "", "binary index path (default: config index, data/graph.idx)")
 	goldPath := fs.String("gold", defaultGold, "gold QA jsonl")
-	kChunks := fs.Int("k-chunks", 4, "lexical search hits")
-	maxChunks := fs.Int("chunks", 4, "max evidence chunks")
-	hops := fs.Int("hops", 2, "max graph traversal hops")
-	maxTokens := fs.Int("max-tokens", 120, "max tokens for an LLM answer")
+	kChunks := fs.Int("k-chunks", 0, "lexical search hits (default: config k_chunks, 4)")
+	maxChunks := fs.Int("chunks", 0, "max evidence chunks (default: config max_chunks, 4)")
+	hops := fs.Int("hops", -1, "max graph traversal hops (default: config hops, 2)")
+	maxTokens := fs.Int("max-tokens", 0, "max tokens for an LLM answer (default: config max_tokens, 120)")
 	outPath := fs.String("out", "", "write the full JSON report here")
 	verbose := fs.Bool("verbose", false, "print every answer with citations")
 	common := addCommon(fs)
@@ -388,11 +444,39 @@ func cmdEval(args []string) {
 	if _, err := os.Stat(*goldPath); err != nil {
 		fail("gold file not found: %s", *goldPath)
 	}
-	mode, client, note := prepareMode(common.mode, common.baseURL, common.model)
-	view := openIndexOrFail(*indexPath)
+	cfg := loadConfig(*configPath)
+	index := *indexPath
+	if index == "" {
+		index = cfg.Index
+	}
+	k := *kChunks
+	if k <= 0 {
+		k = cfg.KChunks
+	}
+	chunks := *maxChunks
+	if chunks <= 0 {
+		chunks = cfg.MaxChunks
+	}
+	h := *hops
+	if h < 0 {
+		h = cfg.Hops
+	}
+	tokens := *maxTokens
+	if tokens <= 0 {
+		tokens = cfg.MaxTokens
+	}
+	modeInput := common.mode
+	if strings.TrimSpace(modeInput) == "" && strings.TrimSpace(os.Getenv("TINYRAG_MODE")) == "" {
+		modeInput = cfg.Mode
+	}
+	mode, client, note := prepareMode(modeInput, common.baseURL, common.model)
+	if !common.jsonOut {
+		fmt.Printf("mode: %s (%s)\n", mode, note)
+	}
+	view := openIndexOrFail(index)
 	defer view.Close()
-	opts := retrieve.Options{KChunks: *kChunks, Hops: *hops, MaxChunks: *maxChunks, MaxPaths: 8, UseGraph: true}
-	report, err := eval.RunComparison(view, *goldPath, mode, client, opts, *maxTokens)
+	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: true}
+	report, err := eval.RunComparison(view, *goldPath, mode, client, opts, tokens)
 	if err != nil {
 		fail("error: %v", err)
 	}
@@ -415,7 +499,7 @@ func cmdEval(args []string) {
 		return
 	}
 	fmt.Printf("mode: %s (%s)\n", mode, note)
-	fmt.Printf("gold: %s (%d questions), k_chunks=%d, hops=%d, max_chunks=%d\n", *goldPath, report.Graph.Aggregate.N, *kChunks, *hops, *maxChunks)
+	fmt.Printf("gold: %s (%d questions), k_chunks=%d, hops=%d, max_chunks=%d\n", *goldPath, report.Graph.Aggregate.N, k, h, chunks)
 	printAggregate(report.Graph.Label, report.Graph.Aggregate)
 	printAggregate(report.NoGraph.Label, report.NoGraph.Aggregate)
 	for _, part := range []eval.EvalReport{report.Graph, report.NoGraph} {
@@ -446,6 +530,56 @@ func cmdEval(args []string) {
 func printAggregate(label string, agg eval.Aggregate) {
 	fmt.Printf("%-22s accuracy=%.2f  exact_evidence=%.2f  contains_answer=%.2f  recall=%.2f  abstain=%.2f\n",
 		label, agg.Accuracy, agg.ExactEvidenceRate, agg.ContainsAnswerRate, agg.MeanEvidenceRecall, agg.AbstainRate)
+}
+
+func cmdQA(args []string) {
+	fs := flag.NewFlagSet("qa", flag.ExitOnError)
+	docsDir := fs.String("docs", "", "folder of .txt/.md/.markdown files to index")
+	question := fs.String("question", "", "question to answer")
+	configPath := fs.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
+	noGraph := fs.Bool("no-graph", false, "lexical-only baseline (no graph traversal)")
+	kChunks := fs.Int("k-chunks", 0, "lexical search hits (default: config k_chunks, 4)")
+	maxChunks := fs.Int("chunks", 0, "max evidence chunks (default: config max_chunks, 4)")
+	hops := fs.Int("hops", -1, "max graph traversal hops (default: config hops, 2)")
+	maxTokens := fs.Int("max-tokens", 0, "max tokens for an LLM answer (default: config max_tokens, 120)")
+	common := addCommon(fs)
+	parseArgs(fs, args)
+	if strings.TrimSpace(*docsDir) == "" || strings.TrimSpace(*question) == "" {
+		fail("usage: tinyrag qa --docs DIR --question \"question\"")
+	}
+	cfg := loadConfig(*configPath)
+	k := *kChunks
+	if k <= 0 {
+		k = cfg.KChunks
+	}
+	chunks := *maxChunks
+	if chunks <= 0 {
+		chunks = cfg.MaxChunks
+	}
+	h := *hops
+	if h < 0 {
+		h = cfg.Hops
+	}
+	tokens := *maxTokens
+	if tokens <= 0 {
+		tokens = cfg.MaxTokens
+	}
+	modeInput := common.mode
+	if strings.TrimSpace(modeInput) == "" && strings.TrimSpace(os.Getenv("TINYRAG_MODE")) == "" {
+		modeInput = cfg.Mode
+	}
+	mode, client, note := prepareMode(modeInput, common.baseURL, common.model)
+	if !common.jsonOut {
+		fmt.Fprintf(os.Stderr, "mode: %s (%s)\n", mode, note)
+	}
+	result, err := folderqa.Run(folderqa.Options{
+		DocsDir: *docsDir, Question: *question, Mode: mode, Client: client, UseGraph: !*noGraph,
+		KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, MaxTokens: tokens,
+	})
+	if err != nil {
+		fail("error: %v", err)
+	}
+	printJSON(result)
 }
 
 func cmdExport(args []string) {
@@ -535,7 +669,7 @@ func cmdVersion(args []string) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: tinyrag <command> [flags]
-commands: ingest, build, index, summarize, ask, eval, export, bench, version`)
+commands: ingest, build, index, summarize, ask, qa, eval, export, bench, version`)
 }
 
 func main() {
@@ -554,6 +688,8 @@ func main() {
 		cmdSummarize(os.Args[2:])
 	case "ask":
 		cmdAsk(os.Args[2:])
+	case "qa":
+		cmdQA(os.Args[2:])
 	case "eval":
 		cmdEval(os.Args[2:])
 	case "export":

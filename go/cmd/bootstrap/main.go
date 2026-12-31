@@ -12,30 +12,45 @@ import (
 	"os"
 	"time"
 
+	"github.com/jbaktir/tinyrag/internal/config"
 	"github.com/jbaktir/tinyrag/internal/httpapi"
 	"github.com/jbaktir/tinyrag/internal/index"
 	"github.com/jbaktir/tinyrag/internal/lambda"
+	"github.com/jbaktir/tinyrag/internal/retrieve"
 )
-
-func envOr(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return fallback
-}
 
 func main() {
 	serveAddr := flag.String("serve", "", "serve plain HTTP on this address, for example :8080")
-	indexPath := flag.String("index", envOr("TINYRAG_INDEX", "data/graph.idx"), "binary graph index path")
+	indexPath := flag.String("index", "", "binary graph index path (default: TINYRAG_INDEX, config index, or data/graph.idx)")
+	configPath := flag.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
 	flag.Parse()
 
-	view, err := index.Open(*indexPath)
+	fileCfg, warnings := config.Load(config.Path(*configPath))
+	for _, warning := range warnings {
+		fmt.Fprintln(os.Stderr, "tinyrag: warning:", warning)
+	}
+	resolvedIndex := *indexPath
+	if resolvedIndex == "" {
+		resolvedIndex = os.Getenv("TINYRAG_INDEX")
+	}
+	if resolvedIndex == "" {
+		resolvedIndex = fileCfg.Index
+	}
+
+	view, err := index.Open(resolvedIndex)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tinyrag: cannot open index %s: %v\n", *indexPath, err)
+		fmt.Fprintf(os.Stderr, "tinyrag: cannot open index %s: %v\n", resolvedIndex, err)
 		os.Exit(1)
 	}
 	defer view.Close()
+
 	cfg := httpapi.DefaultConfig()
+	cfg.Mode = fileCfg.Mode
+	cfg.Retrieve = retrieve.Options{
+		KChunks: fileCfg.KChunks, Hops: fileCfg.Hops, MaxChunks: fileCfg.MaxChunks,
+		MaxPaths: fileCfg.MaxPaths, UseGraph: true,
+	}
+	cfg.MaxTokens = fileCfg.MaxTokens
 
 	if *serveAddr != "" {
 		server := &http.Server{
