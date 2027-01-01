@@ -19,6 +19,7 @@ All notable changes to tinyrag. Format follows Keep a Changelog. Fixed headings:
 
 ### Changed
 
+- `docs/LIMITS.md` records the real Lambda size ladder on 2027-01-01 (256 MB, always-free tier, $0): 997 to 211,489 chunks, flat cold init 55 to 69 ms, warm p50 13 ms to 4.1 s, max memory 24 to 148 MB; the largest that fits is 323 documents/211,489 chunks (170.2 MB index, 49.5 MB zip), zip size breaks first.
 - README and `docs/LIMITS.md` record the real AWS Lambda run on 2026-12-31 (us-east-1, `provided.al2023`, arm64, 256 MB, always-free tier, $0): cold init 55 ms plus 2.7 ms run, warm p50 1.6 ms over 30 sequential invokes, max memory 20 to 23 MB; zip size corrected to 2.76 MiB (2,896,536 B).
 - README states plainly that chunking, extraction, graph build and embeddings happen offline outside Lambda; the Lambda only loads the prebuilt index and answers. `docs/LIMITS.md` documents the static graph file, pull cap/order, strict loader, and synthetic-fixture limits.
 
