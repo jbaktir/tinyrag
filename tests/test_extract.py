@@ -1,6 +1,6 @@
 import unittest
 
-from graphrag.extract import extract_offline, extract_with_llm, parse_extraction_json
+from graphrag.extract import extract_entities_from_text, extract_offline, extract_with_llm, parse_extraction_json
 
 
 class OfflineExtractorTest(unittest.TestCase):
@@ -39,6 +39,24 @@ class OfflineExtractorTest(unittest.TestCase):
     def test_deterministic(self):
         text = "Helios uses Orbit. Orbit depends on Sable. Sable runs on the Okafor cluster."
         self.assertEqual(extract_offline(text), extract_offline(text))
+
+    def test_unicode_span_u0130_uses_original_text_offsets(self):
+        # U+0130 lowercases to two characters in Python, so an offset taken
+        # from text.lower() is not an offset in text.
+        text = "\u0130stanbul The Acme Labs uses Orbit"
+        spans = extract_entities_from_text(text)
+        self.assertTrue(spans)
+        for name, start, end in spans:
+            self.assertEqual(text[start:end], name)
+
+    def test_unicode_span_u2126_uses_original_text_offsets(self):
+        # U+2126 (Ohm sign) is the matching Go case: strings.ToLower shrinks it
+        # from three bytes to two, so offsets must stay on the original text.
+        text = "\u2126\u2126\u2126 The Acme Labs uses Orbit"
+        spans = extract_entities_from_text(text)
+        self.assertTrue(spans)
+        for name, start, end in spans:
+            self.assertEqual(text[start:end], name)
 
     def test_booking_org_type(self):
         result = extract_offline("Helios is built by Kestrel Labs.")

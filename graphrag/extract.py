@@ -122,16 +122,15 @@ def extract_entities_from_text(text):
         cleaned = _clean_candidate(match.group(1))
         if not cleaned:
             continue
-        # keep the span of the cleaned phrase when it lost leading stopwords
-        start = match.start(1)
-        if text[start:].lower().startswith(cleaned.lower()):
-            end = start + len(cleaned)
-        else:
-            pos = text.lower().find(cleaned.lower(), match.start(1), match.end(1) + 1)
-            if pos < 0:
-                continue
-            start = pos
-            end = pos + len(cleaned)
+        # Keep the span of the cleaned phrase when it lost leading stopwords.
+        # Find it on the ORIGINAL text: lowercasing can change length (U+0130
+        # expands, U+2126 shrinks), so an offset in text.lower() is not an
+        # offset in text.
+        pos = text.find(cleaned, match.start(1), match.end(1) + 1)
+        if pos < 0:
+            continue
+        start = pos
+        end = pos + len(cleaned)
         key = (cleaned.lower(), start, end)
         if key in seen:
             continue

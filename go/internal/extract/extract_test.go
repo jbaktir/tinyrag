@@ -140,3 +140,28 @@ func TestExtractEntitiesUnicodeOffsets(t *testing.T) {
 		t.Fatalf("cue offsets misaligned with unicode text: evidence = %q", relation.Evidence)
 	}
 }
+
+func TestExtractEntitiesSpanU0130(t *testing.T) {
+	// U+0130 expands under strings.ToLower; the span must still slice the
+	// original text.
+	text := "İstanbul The Acme Labs uses Orbit"
+	for _, item := range ExtractEntitiesFromText(text) {
+		if text[item.start:item.end] != item.name {
+			t.Fatalf("span for %q = %q", item.name, text[item.start:item.end])
+		}
+	}
+}
+
+func TestExtractEntitiesSpanU2126(t *testing.T) {
+	// U+2126 (Ohm sign) shrinks under strings.ToLower.
+	text := "ΩΩΩ The Acme Labs uses Orbit"
+	mentions := ExtractEntitiesFromText(text)
+	if len(mentions) == 0 {
+		t.Fatalf("no entities found")
+	}
+	for _, item := range mentions {
+		if text[item.start:item.end] != item.name {
+			t.Fatalf("span for %q = %q", item.name, text[item.start:item.end])
+		}
+	}
+}
