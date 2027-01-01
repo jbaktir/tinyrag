@@ -12,6 +12,13 @@ The gate builds the binaries, runs the Python and Go unit tests and benchmarks, 
 
 **Offline build, online answer.** Chunking, extraction, the graph build and any embeddings happen offline, outside Lambda. The Lambda only loads the prebuilt index and answers. The graph can come from a separate graph-building system through `tinyrag build --graph graph.jsonl`; when no graph file is given, tinyrag falls back to its own offline text extraction.
 
+## Related repos
+
+- [chunk-graph](https://github.com/jbaktir/chunk-graph) builds `graph.jsonl` from text chunks. Tinyrag loads it with `tinyrag build --graph graph.jsonl`.
+- [pdf-rag-bench](https://github.com/jbaktir/pdf-rag-bench) has 32 real PDFs, 300 questions and gold chunks. It measures recall@k and MRR, and calls `tinyrag eval --docs DIR --gold GOLD.jsonl`.
+
+The chain: chunk-graph builds `graph.jsonl`, tinyrag answers, pdf-rag-bench measures.
+
 ## What it does
 
 ```

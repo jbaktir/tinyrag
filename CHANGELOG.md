@@ -6,6 +6,9 @@ All notable changes to tinyrag. Format follows Keep a Changelog. Fixed headings:
 
 ### Added
 
+- MIT `LICENSE`, matching the other public repos.
+- README "Related repos" section linking chunk-graph and pdf-rag-bench.
+
 - Portable `graph.jsonl` input for `tinyrag build --graph FILE` and `tinyrag index --graph FILE`: one node or edge JSON object per line; a bad line fails with the file and line number. Without the file, tinyrag falls back to text extraction exactly as before. The index records the external-graph flag; the loader lives in `internal/graph/graphfile.go`.
 - Related-chunk pull for graph-file indexes: each lexical hit pulls up to 2 chunks (4 total) on touching edges; lexical hits keep BM25 order and pulled chunks follow after all lexical hits, ordered by source hit then EXCEPTION, LIMITATION, CONDITION, then other types in edge order. Existing lexical chunks are never pulled again. Every evidence chunk has `kind` (`lexical` or `pulled`), pulled chunks carry `pulled_by` (`relation_type`, `source_chunk`), and answers carry `citation_details` with the same kind. `--no-expand` turns the pull off for comparison.
 - Exception fixture and runnable example: `examples/exception-corpus/`, `examples/exception-graph.jsonl`, `examples/exception-gold.jsonl` (10 questions), and `examples/graph_example.sh` (run by the gate). Expand 1.00, keyword-only 0.00, `--no-expand` 0.00.
