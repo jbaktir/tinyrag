@@ -10,7 +10,7 @@ The gate builds the binaries, runs the Python and Go unit tests and benchmarks, 
 
 `tinyrag` turns a small corpus into a graph, answers questions from a prebuilt binary index, and scores itself against a no-graph baseline. The Go runtime in `go/` is the deployment target: standard library only, zero third-party modules, `CGO_ENABLED=0`. The first version (Python, standard library only) stays in `graphrag/` as the readable reference.
 
-**Offline build, online answer.** Chunking, extraction, the graph build and any embeddings happen offline, outside Lambda. The Lambda only loads the prebuilt index and answers. The graph can come from a separate graph-building system through `tinyrag build --graph graph.jsonl`; when no graph file is given, tinyrag falls back to its own offline text extraction.
+**Offline build, online answer.** Chunking, extraction, the graph build and chunk embeddings happen offline, outside Lambda. The Lambda loads the prebuilt index and the small embedding model, embeds the question inside the binary, and answers. Retrieval can be BM25, dense (bge-small) or hybrid. The graph can come from a separate graph-building system through `tinyrag build --graph graph.jsonl`; when no graph file is given, tinyrag falls back to its own offline text extraction.
 
 ## Related repos
 
@@ -32,7 +32,7 @@ store.json       JSON graph, communities, summaries
    |            (strings blob, node/edge/chunk tables, BM25 postings, sorted edges)
    v
 graph.idx        mapped read-only at query time (no JSON parsing, no heap copy)
-   | ask        BM25 + seed linking + up to 2 hops + path focus
+   | ask        BM25, dense or hybrid + seed linking + up to 2 hops + path focus
    |            -> cited sentence or an honest abstain
    v
 eval             exact-evidence score: graph+lexical vs no-graph, same budget
@@ -41,11 +41,11 @@ eval             exact-evidence score: graph+lexical vs no-graph, same budget
 ## Why Go
 
 - AWS Lambda has a native Go runtime (`provided.al2023`), so there is no custom runtime shim.
-- Go builds one static arm64 binary (6.69 MiB here; 2.75 MiB zipped) that starts in milliseconds.
+- Go builds one static arm64 binary (6.81 MiB here; 2.79 MiB zipped with the fixture index) that starts in milliseconds.
 - Go's standard library covers JSON, HTTP, SHA-256 and tests. This repo has no third-party modules.
 - Compile time is short, memory stays low, and agents can read and maintain the code.
 
-Rust is not used. The rule is: Rust only if the 256 MB memory gate fails and numbers prove Rust wins. On this box the handler peaks around 12 MiB under RIE at the 256 MB setting, so Rust is not justified. Rust would enter only after a measured failure: a much lower memory cap that Go cannot meet after profiling, embedding tensor work Go cannot fit in budget, or a sub-millisecond startup requirement.
+Rust is not used. The rule is: Rust only if the 256 MB memory gate fails and numbers prove Rust wins. On this box the handler peaks around 12 MiB under RIE, and the dense hybrid handler peaked at 122 MB on real Lambda at the 256 MB setting, so Rust is not justified. The pure-Go bge-small query embedder fits in the same static binary with zero third-party modules. Rust would enter only after a measured failure: a much lower memory cap that Go cannot meet after profiling, or a sub-millisecond startup requirement.
 
 ## Quickstart: fixture corpus
 
@@ -180,6 +180,38 @@ MRR       1.0000
 
 The JSON also has the `rows` array (left out here for brevity). The example has three questions: two use `gold_chunks` and one uses `answer_span`. `go test ./internal/eval` runs the same fixture through the Go API.
 
+## Dense and hybrid retrieval
+
+The query embedder is pure Go (no cgo, no third-party modules): `BAAI/bge-small-en-v1.5`, 12 layers, 384 hidden size, 12 heads, CLS pooling, L2-normalized output, with the query prefix `Represent this sentence for searching relevant passages: `. Weights are quantized per row to int8 with fp32 scales in a custom `TINYEMB1` file (33,915,843 B = 32.35 MiB). Chunk embeddings are made offline by the index builder; the question is embedded at query time inside the binary. This is the smallest free model tested that wins on pdf-rag-bench; pointwise int8 vectors keep the query embedder fast enough for Lambda. It was validated against GPU `sentence-transformers` bge-small vectors (cosine 0.9998 on chunks and queries).
+
+Build the model file offline (the model file is not committed):
+
+```bash
+python3 scripts/build_embed_model.py HF_MODEL_DIR data/embed.tiny
+```
+
+`HF_MODEL_DIR` is a local `BAAI/bge-small-en-v1.5` folder with `config.json`, `vocab.txt` and `model.safetensors`; the script needs numpy and safetensors (offline only). `data/*.tiny` is gitignored.
+
+Build an index with embeddings and query it:
+
+```bash
+./dist/tinyrag build --store /tmp/store.json --index /tmp/graph.idx --embed-model data/embed.tiny
+./dist/tinyrag ask "Which company employs the engineer who maintains Orbit?" --index /tmp/graph.idx \
+  --embed-model data/embed.tiny --retrieval hybrid --hybrid-weight 0.5
+./dist/tinyrag eval --store /tmp/store.json --gold eval/gold.jsonl \
+  --embed-model data/embed.tiny --retrieval hybrid --k-chunks 5 --chunks 5
+```
+
+| Retrieval mode | Ranking | Graph pull |
+|---|---|---|
+| `bm25` (default) | BM25 only; old indexes and commands are unchanged | 1-hop pull and gated exception placement as before |
+| `dense` | cosine similarity between the query vector and chunk vectors | off in dense-only use; graph evidence is appended after dense hits when graph is on |
+| `hybrid` | per-query min-max normalized BM25 and dense scores, weighted sum; `--hybrid-weight` is the BM25 weight (default 0.5) | lexical/fused hits first, then graph/pulled chunks, for fallback indexes; an external graph keeps the gated exception placement inside top 5 |
+
+`--embed-vectors FILE` (TINYVEC1, fp16 vectors keyed by chunk id) lets a GPU builder supply chunk vectors offline; `--embed-model` makes the Go builder embed chunks itself. For indexes built from a portable graph file, pulled chunks still never outrank lexical hits; the exception gate places a pulled exception chunk right after the first lexical hit for qualification questions. `retrieve.DenseScorer` and `retrieve.HybridScorer` implement `retrieve.Scorer`; `retrieve.QueryEmbedder` is set in `retrieve.Options`, and an explicit `opts.Scorer` still wins. The index format is version 3 (176-byte header) with an int8 dense section plus one fp32 scale per chunk; version 2 indexes still open and read as BM25 indexes.
+
+CLI flags: `--embed-model`, `--retrieval bm25|dense|hybrid`, `--hybrid-weight` on `build`, `index`, `ask`, `eval`, `qa`. `tinyrag qa` and `bootstrap` read the config file; `bootstrap` also reads `TINYRAG_EMBED_MODEL` and `TINYRAG_RETRIEVAL`.
+
 ## Config
 
 Config is an optional plain JSON file: `tinyrag.json` in the working folder, or `--config PATH`, or `TINYRAG_CONFIG`. `tinyrag.example.json` is a checked-in example. A missing file gives the defaults with no warning. A bad optional value falls back to its default with one warning on stderr; bad JSON falls back all fields with one warning; unknown keys are ignored.
@@ -193,8 +225,11 @@ Config is an optional plain JSON file: `tinyrag.json` in the working folder, or 
 | `max_chunks` | `4` | max evidence chunks (shared with baseline) |
 | `max_paths` | `8` | max graph paths (path candidate cap is `max_paths * 32`) |
 | `max_tokens` | `120` | max tokens for an LLM answer |
+| `embed_model` | `""` | path to the `TINYEMB1` embedder file; empty turns embeddings off |
+| `retrieval` | `"bm25"` | `bm25`, `dense`, or `hybrid` |
+| `hybrid_weight` | `0.5` | BM25 weight in hybrid fusion (0 < weight <= 1) |
 
-Precedence: CLI flag, then environment (`TINYRAG_INDEX`, `TINYRAG_MODE`, `TINYRAG_CONFIG`), then config file, then defaults. `bootstrap`, `tinyrag ask`, `tinyrag eval`, and `tinyrag qa` read the config.
+Precedence: CLI flag, then environment (`TINYRAG_INDEX`, `TINYRAG_MODE`, `TINYRAG_CONFIG`, `TINYRAG_EMBED_MODEL`, `TINYRAG_RETRIEVAL`), then config file, then defaults. `bootstrap`, `tinyrag ask`, `tinyrag eval`, and `tinyrag qa` read the config.
 
 ## Extension points and examples
 
@@ -202,14 +237,14 @@ Every extension point has a runnable example that a test runs:
 
 | Seam | Where | Runnable example |
 |---|---|---|
-| Chunk scorer (embedding seam) | `retrieve.Scorer` in `Options.Scorer` | `cd go && go test ./examples -run Example_scorer -v` (`go/examples/scorer_example_test.go`) |
+| Chunk scorer (embedding seam) | `retrieve.Scorer` in `Options.Scorer`; built-in `DenseScorer` and `HybridScorer` | `cd go && go test ./examples -run Example_scorer -v` (`go/examples/scorer_example_test.go`) |
 | Config file | `internal/config` | `cd go && go test ./examples -run Example_config -v` (`go/examples/config_example_test.go`) |
 | Folder command for harnesses | `tinyrag qa` / `internal/folderqa` | `bash examples/qa_folder.sh` (run by the gate and by `internal/folderqa` tests) |
 | Retrieval eval for harnesses | `tinyrag eval --docs/--store` / `internal/eval/retrieval.go` | `bash examples/eval_retrieval.sh` (run by the gate; gold format in "Retrieval eval") |
 | Optional LLM answerer | `mode=llm` / `mode=auto` over `net/http` | `go test ./internal/answer -run TestLLMAnswer` (stub OpenAI server; no real model run) |
 | Portable graph file + related-chunk pull | `tinyrag build --graph FILE` / `internal/graph/graphfile.go` | `bash examples/graph_example.sh` (run by the gate; fixture in `examples/exception-*`) |
 
-The BM25 default is `retrieve.BM25Scorer`. To add embeddings, implement `Scorer` and pass it in `Options.Scorer`. The index format is one string blob plus fixed tables, so a vector table fits as a new section without changing the view API. Runtime packages `index`, `retrieve`, and `answer` never import `encoding/json`; a test enforces this.
+The BM25 default is `retrieve.BM25Scorer`; dense and hybrid are built in behind the same seam (`DenseScorer`, `HybridScorer`). To add another scorer, implement `Scorer` and pass it in `Options.Scorer`. Runtime packages `index`, `retrieve`, and `answer` never import `encoding/json`; a test enforces this.
 
 ## Measured numbers
 
@@ -219,13 +254,15 @@ Measured 2026-12-31 on the Linux box: AMD Ryzen 9 3900X (24 threads), 62 GiB RAM
 
 | Artifact | Build | Size |
 |---|---|---|
-| Lambda `bootstrap` (arm64) | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64`, `-trimpath -ldflags "-s -w"` | **7,012,512 B (6.69 MiB)** |
-| Lambda zip (`dist/function.zip`) | zip of arm64 `bootstrap` + fixture `data/graph.idx` | **2,896,536 B (2.76 MiB)** |
-| Local server binary (linux amd64) | same flags | 7,594,144 B (7.24 MiB) |
-| CLI binary (linux amd64) | same flags | 7,520,416 B (7.17 MiB) |
+| Lambda `bootstrap` (arm64) | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64`, `-trimpath -ldflags "-s -w"` | **7,143,584 B (6.81 MiB)** |
+| Lambda zip (`dist/function.zip`, fixture BM25) | zip of arm64 `bootstrap` + fixture `data/graph.idx` | **2,925,790 B (2.79 MiB)** |
+| Dense hybrid Lambda zip (pdf-rag-bench index) | arm64 `bootstrap` + `tinyrag.json` + `data/graph.idx` (491,850 B) + `data/embed.tiny` (33,915,843 B) | **33,521,697 B (31.97 MiB; 41,551,380 B uncompressed)** |
+| `bge-small-en-v1.5` `TINYEMB1` model file | int8 per-row quantized, fp32 scales | **33,915,843 B (32.35 MiB)** |
+| Local server binary (linux amd64) | same flags | 7,733,408 B (7.38 MiB) |
+| CLI binary (linux amd64) | same flags | 7,712,928 B (7.36 MiB) |
 | Cloud Run image | multi-stage build, distroless static nonroot | 17.1 MB |
 
-The zip is far below the 50 MB Lambda zip limit, so v0.2.0 uses zip deployment on `provided.al2023`, not a container image.
+The fixture zip is far below the 50 MB Lambda zip limit. The dense hybrid zip at the pdf-rag-bench index size is 31.97 MiB (below 50 MB, with about 18 MB of zip headroom); see `docs/LIMITS.md` for the dense size limit on larger corpora.
 
 ### Peak memory (`/usr/bin/time -v`, Maximum resident set size)
 
@@ -249,6 +286,8 @@ Streaming cut offline memory on the same 10,000-chunk corpus (5,000 docs, store 
 | HTTP server cold start (spawn to `/api/health` 200, 20 runs) | **median 8.32 ms**, min 4.78 ms, max 21.54 ms |
 | Lambda handler via RIE, 18 questions | first invoke (cold, includes RIE + spawn) 43.1 ms; **warm p50 7.96 ms, p95 15.71 ms**, mean 10.68 ms |
 | 10k-chunk dense synthetic graph, one question | graph p50 about 11 ms, no-graph p50 about 6.5 ms |
+| Dense/hybrid retrieval with bge-small (x86, warm) | query embedding dominates: pdfqa p50 539 ms dense / 522 ms hybrid; FinanceBench 116,650 chunks 760 ms dense / 910 ms hybrid; open-rag-bench 23k chunks 447 ms dense / 506 ms hybrid |
+| Real AWS Lambda arm64 dense hybrid (pdf-rag-bench index) | cold init 384.6 ms + cold run 1950.0 ms (client wall 2.69 s); warm p50 1930.5 ms over 30 sequential invokes; max memory 122 MB of 256 MB |
 
 Go benchmarks (`cd go && go test -run=^$ -bench=. -benchtime=1s -benchmem ./internal/answer/`):
 
@@ -274,6 +313,92 @@ Offline mode (`./dist/tinyrag eval --index /tmp/graph.idx --gold eval/gold.jsonl
 | no graph (Python v0.1 reference) | 0.67 (12/18) | 0.67 | 0.83 | 1.00 (12/12) | 0.00 (0/6) | 2.2 ms |
 
 Why the graph wins here: every single-hop question passes in both modes, because the fact is in one sentence. All 6 multi-hop questions fail without the graph, because the second hop lives in another chunk. The graph mode follows the entity chain and cites both bridge chunks. The fixture questions share words with the graph relation types, so treat the gap as a mechanism check, not a quality claim.
+
+## Retrieval benchmark results (dense and hybrid)
+
+All rows use the same questions as the earlier runs. Historical pdf-rag-bench numbers (from `eval/pdf-domains/RESULTS.md` and `pdf-rag-bench/RESULTS.md`, which use a richer span-overlap hit rule) are kept here so the old loss is visible:
+
+| Old pdf-rag-bench row (300 q, 162 chunks) | recall@1 | recall@3 | recall@5 | MRR |
+|---|---|---|---|---|
+| Python v0.1 tinyrag no-graph (old loss) | 0.603 | 0.823 | 0.870 | 0.713 |
+| Go no-graph BM25 control | 0.710 | 0.873 | 0.913 | 0.797 |
+| Go graph BM25 (tinyrag today) | 0.697 | 0.873 | 0.913 | 0.790 |
+| pdf-rag-bench deterministic BM25 baseline | 0.683 | 0.860 | 0.903 | 0.773 |
+
+The rerun below scores exact gold chunk ids for pdf-rag-bench (gold = `labels` in `questions.jsonl`) and the exception fixture, and uses the external harness rules for the other two (open-rag-bench and pdfqa: any chunk of the gold document; FinanceBench: gold page marker or gold document). Hybrid uses weight 0.5, k=5, max_chunks=5.
+
+| Benchmark | System | recall@1 | recall@3 | recall@5 | MRR |
+|---|---|---|---|---|---|
+| pdf-rag-bench (300 q, 162 chunks) | plain BM25 (no graph) | 0.6867 | 0.8900 | 0.9300 | 0.7931 |
+| pdf-rag-bench | tinyrag today (BM25 + graph) | 0.6700 | 0.8900 | 0.9300 | 0.7836 |
+| pdf-rag-bench | tinyrag dense (no graph) | 0.6067 | 0.7867 | 0.8267 | 0.6982 |
+| pdf-rag-bench | **tinyrag hybrid** | **0.7300** | 0.8833 | **0.9333** | **0.8118** |
+| open-rag-bench (769 q, 100 PDFs, 22,956 chunks) | plain BM25 (no graph) | 0.9532 | 0.9896 | 0.9961 | 0.9718 |
+| open-rag-bench | tinyrag today (BM25 + graph) | 0.9519 | 0.9896 | 0.9961 | 0.9712 |
+| open-rag-bench | tinyrag dense (no graph) | 0.9610 | 0.9870 | 0.9909 | 0.9736 |
+| open-rag-bench | **tinyrag hybrid** | **0.9792** | **0.9935** | **0.9974** | **0.9870** |
+| FinanceBench (150 q, 84 docs, 116,650 chunks) | plain BM25 (no graph) | 0.2200 | 0.4000 | 0.4733 | 0.3152 |
+| FinanceBench | tinyrag today (BM25 + graph) | 0.2267 | 0.4067 | 0.4733 | 0.3202 |
+| FinanceBench | **tinyrag dense (no graph)** | **0.4400** | **0.6733** | **0.7800** | **0.5629** |
+| FinanceBench | tinyrag hybrid | 0.3067 | 0.4400 | 0.5667 | 0.3923 |
+| Exception fixture (10 q, 4 docs) | plain BM25 (no graph) | 0.0000 | 0.9000 | 1.0000 | 0.3750 |
+| Exception fixture | tinyrag today (BM25 + graph) | 0.0000 | 0.9000 | 1.0000 | 0.3750 |
+| Exception fixture | **tinyrag dense (no graph)** | **0.4000** | **1.0000** | **1.0000** | **0.6833** |
+| Exception fixture | tinyrag hybrid (graph) | 0.0000 | **1.0000** | **1.0000** | **0.4167** |
+
+Plain reading of the numbers, including regressions:
+
+- pdf-rag-bench: hybrid beats plain BM25 and tinyrag today on recall@1 (+0.0433 / +0.0600), recall@5 (+0.0033), and MRR (+0.0187 / +0.0282). Hybrid recall@3 is 0.8833, slightly below 0.8900 (-0.0067). Dense alone loses to BM25 on all three recalls here, so dense is not the default.
+- open-rag-bench: hybrid improves all four metrics over tinyrag today and plain BM25. Dense alone improves recall@1, MRR and doc hit@1, but recall@3 (0.9870) and recall@5 (0.9909) are slightly below BM25 (0.9896 / 0.9961).
+- FinanceBench: both dense and hybrid beat the BM25 baselines; dense is clearly best (recall@1 0.4400, recall@5 0.7800). Hybrid is below dense there (0.3067 / 0.5667) because BM25 is weak on this corpus.
+- Exception fixture: expansion accuracy stays 1.00 (the gate check). For exact gold chunks, dense improves recall@1 to 0.40; hybrid lifts recall@3 from 0.90 to 1.00 and MRR from 0.375 to 0.4167, while recall@1 stays 0 because the top lexical hit is the rule chunk and the pulled exception chunk follows it by design.
+
+Reproduce pdf-rag-bench and the exception fixture from this repo:
+
+```bash
+bash scripts/build.sh
+# Exception fixture, exact gold chunks (build model first; see Dense and hybrid retrieval)
+./dist/tinyrag ingest examples/exception-corpus --store /tmp/exc-store.json
+./dist/tinyrag build --store /tmp/exc-store.json --graph examples/exception-graph.jsonl \
+  --index /tmp/exc.idx --embed-model data/embed.tiny
+python3 scripts/eval_ask.py ./dist/tinyrag /tmp/exc.idx examples/exception-gold.jsonl --no-graph
+python3 scripts/eval_ask.py ./dist/tinyrag /tmp/exc.idx examples/exception-gold.jsonl
+python3 scripts/eval_ask.py ./dist/tinyrag /tmp/exc.idx examples/exception-gold.jsonl --no-graph --retrieval dense --embed-model data/embed.tiny
+python3 scripts/eval_ask.py ./dist/tinyrag /tmp/exc.idx examples/exception-gold.jsonl --retrieval hybrid --embed-model data/embed.tiny
+
+# pdf-rag-bench: labels become tinyrag gold_chunks; store from eval/pdf-domains/work/tinyrag_store.json
+python3 -c 'import json; [print(json.dumps({"id": q["question_id"], "question": q["question"], "gold_chunks": q["labels"]})) for q in map(json.loads, open("../pdf-rag-bench/questions.jsonl"))]' > /tmp/pdfbench_gold.jsonl
+./dist/tinyrag eval --store eval/pdf-domains/work/tinyrag_store.json --gold /tmp/pdfbench_gold.jsonl \
+  --k-chunks 5 --chunks 5 --out /tmp/r-bm25.json >/dev/null
+./dist/tinyrag eval --store eval/pdf-domains/work/tinyrag_store.json --gold /tmp/pdfbench_gold.jsonl \
+  --k-chunks 5 --chunks 5 --retrieval hybrid --embed-model data/embed.tiny --out /tmp/r-hybrid.json >/dev/null
+```
+
+For the external benchmarks, build each `work/<bench>/store.json` with `tinyrag-external-eval` as before, then build an index with chunk vectors and score it with `scripts/eval_server.py`:
+
+```bash
+# chunks JSONL: one line {"id": chunk_id, "text": chunk_text} from store.json
+python3 - <<'PY'
+import json
+s = json.load(open("work/financebench/store.json"))
+with open("/tmp/financebench.jsonl", "w") as out:
+    for doc in s["documents"].values():
+        for c in doc["chunks"]:
+            out.write(json.dumps({"id": c["id"], "text": c["text"]}) + "\n")
+PY
+# GPU container with sentence-transformers; scripts/embed_vectors_gpu.py writes TINYVEC1 fp16 vectors
+docker run --rm --gpus all --entrypoint python3 \
+  -v "$HOME/.cache/huggingface/hub:/hub:ro" -v /tmp:/work \
+  michaelf34/infinity:latest /work/tinyrag/scripts/embed_vectors_gpu.py \
+  /work/financebench.jsonl /hub/models--BAAI--bge-small-en-v1.5/snapshots/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a /work/financebench.tiny
+../../tinyrag/dist/tinyrag build --store work/financebench/store.json \
+  --index work/financebench/emb.idx --embed-vectors /tmp/financebench.tiny
+python3 ../../tinyrag/scripts/eval_server.py --bench financebench \
+  --index work/financebench/emb.idx --questions results/questions/financebench.jsonl \
+  --mode hybrid --embed-model /tmp/embed.tiny
+```
+
+Use `--bench open_ragbench` with `work/orb_100` and `--bench pdfqa` with `work/pdfqa` for the other two. The external chunk vectors were made with GPU `sentence-transformers` bge-small (same model), and query vectors come from the Go embedder; Go and GPU embedding cosine agreement was 0.9998. `tinyrag build --embed-model data/embed.tiny` also works without a GPU, but is much slower for 100k chunks.
 
 ## HTTP server and deploy
 
@@ -316,7 +441,7 @@ gcloud run deploy tinyrag --image gcr.io/$PROJECT_ID/tinyrag \
   --memory 256Mi --cpu 1 --min-instances 0 --max-instances 1 --port 8080
 ```
 
-**Real AWS Lambda ran on 2026-12-31** (us-east-1, `provided.al2023`, arm64, 256 MB, always-free tier, $0): cold init 55 ms plus 2.7 ms run, warm p50 1.6 ms over 30 sequential invokes, max memory 20 to 23 MB as Lambda reports it. The zip was 2.76 MiB (2,896,536 B). Cloud Run is not deployed yet; its image is built and run locally with Docker (17.1 MB, health and ask OK). Both targets use free-tier settings only.
+**Real AWS Lambda ran on 2026-12-31** with the fixture BM25 index (us-east-1, `provided.al2023`, arm64, 256 MB, always-free tier, $0): cold init 55 ms plus 2.7 ms run, warm p50 1.6 ms over 30 sequential invokes, max memory 20 to 23 MB as Lambda reports it. The zip was 2.76 MiB (2,896,536 B). **Dense hybrid real AWS Lambda ran on 2027-01-01** on the same function settings and account (us-east-1, `provided.al2023`, arm64, 256 MB, always-free tier, $0), with the pdf-rag-bench index (162 chunks, 491,850 B) and the bge-small model in the zip: zip **33,521,697 B (31.97 MiB)**; cold init **384.6 ms** plus cold run **1950.0 ms** (client wall 2.69 s; one extra cold init 445.7 ms in the first batch); warm p50 **1930.5 ms** over 30 sequential invokes (max 3667.6 ms); max memory **122 MB** of 256 MB; 0 errors; the first pdf-rag-bench question cited the gold chunk `tax_guidance__irs_pub17#0000`. No S3 or other billable service was used; the function stays in the always-free tier. Cloud Run is not deployed yet; its image is built and run locally with Docker (17.1 MB, health and ask OK). Both targets use free-tier settings only.
 
 ## Run it locally with RIE
 
@@ -371,7 +496,8 @@ go/                      Go runtime (the deployment target)
   cmd/tinyrag            CLI: ingest, build, index, summarize, ask, qa, eval, export, bench
   cmd/bootstrap          Lambda handler and HTTP server (same binary, -serve or $PORT)
   internal/index         format.go, view.go (mmap view), bm25.go, paths.go
-  internal/retrieve      retrieve.go, seeds.go, paths.go, scorer.go (the embedding seam)
+  internal/retrieve      retrieve.go, seeds.go, paths.go, scorer.go (the embedding seam), dense.go (dense + hybrid scorers)
+  internal/embed         model.go, tokenizer.go, embed.go, vectors.go (pure-Go bge-small query embedder, TINYVEC1)
   internal/answer        answer.go (offline), llm_answer.go (optional model answer)
   internal/graph         graph.go (store), paths.go, folder.go (incremental fold), stream.go and stream_ingest.go (streaming store reads/writes)
   internal/folderqa      one-shot folder index + question for outside harnesses
@@ -392,7 +518,8 @@ corpus/                  synthetic fixture corpus (5 docs)
 eval/gold.jsonl          18 synthetic gold questions
 graphrag/                Python v0.1 reference (readable, not the deployment target)
 tests/                   Python v0.1 tests
-scripts/                 build.sh, gate.sh, local_rie.sh, rie_bench.py, bench.sh, gen_bench_corpus.py
+scripts/                 build.sh, gate.sh, local_rie.sh, rie_bench.py, bench.sh, gen_bench_corpus.py,
+                         build_embed_model.py, embed_vectors_gpu.py, eval_ask.py, eval_server.py
 docs/LIMITS.md           honest limits and trust notes
 Dockerfile               Cloud Run image (distroless)
 .github/workflows/ci.yml Python (3.11, 3.12, 3.13) + gate job on push and pull_request
@@ -418,7 +545,7 @@ The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 
 - **Synthetic fixture eval.** 18 questions over 5 documents; the graph-vs-no-graph gap is a mechanism check, not a quality claim. The 10-question exception fixture is also synthetic and only proves the pull mechanism.
 - **Portable graph file is static.** Tinyrag loads the graph file at build time; it does not run the graph builder or update the graph at query time. The builder lives in its own repo.
-- **No embeddings in v0.2.0.** BM25 is lexical; `retrieve.Scorer` is the seam.
+- **Dense and hybrid have limits.** bge-small is an English 512-token model; dense alone loses to BM25 on pdf-rag-bench (recall@1 0.6067 vs 0.6867), and hybrid recall@3 on pdf-rag-bench is 0.8833 vs 0.8900. The dense hybrid Lambda zip fits at the pdf-rag-bench index size (31.97 MiB) but larger dense indexes add about 388 B per chunk plus the 32.35 MiB model and will exceed the 50 MB zip limit; see `docs/LIMITS.md`.
 - **Offline memory.** On the 10k-chunk corpus, `build` dropped from 223.0 MiB to 65.5 MiB and `ingest` from 193.0 MiB to 45.8 MiB. Both still keep the folded graph or chunks in memory; see `docs/LIMITS.md`.
 - **Path cap.** At most `max_paths * 32` = 256 candidate graph paths per question.
 - **No Cloud Run deploy yet.** Lambda ran on real AWS (2026-12-31, always-free tier, $0); Cloud Run is tested locally only (Docker).
@@ -428,7 +555,7 @@ The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 ## What comes next
 
 1. Real free-tier Cloud Run deploy with cloud cold-start and memory numbers (the free-tier Lambda arm64 256 MB deploy ran on 2026-12-31).
-2. Embedding backend behind `retrieve.Scorer`, a reranker, and a typed path score.
+2. A reranker (dense and hybrid are now built in behind `retrieve.Scorer`) and a typed path score.
 3. A larger gold set (60+ questions, 30+ docs) with a held-out half, run by the other eval chat through `tinyrag qa`.
 4. Run the Go LLM path against the local model and publish token counts and latency.
 5. Optional arm64 emulation, Docker image, and RIE checks in CI.

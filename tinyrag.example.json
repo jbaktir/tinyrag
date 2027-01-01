@@ -5,5 +5,8 @@
   "hops": 2,
   "max_chunks": 4,
   "max_paths": 8,
-  "max_tokens": 120
+  "max_tokens": 120,
+  "embed_model": "",
+  "retrieval": "bm25",
+  "hybrid_weight": 0.5
 }

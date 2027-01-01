@@ -6,6 +6,7 @@ data/eval-report.json
 data/exports/
 data/llm-run.json
 data/graph.idx
+data/*.tiny
 dist/
 
 # eval/pdf-domains generated data (rebuild with scripts/fetch_pdfs.py etc.)
