@@ -1,0 +1,3 @@
+# Go in go/ is the deployment target. Scripts under eval/ are benchmark
+# harnesses; graphrag/ stays counted as the Python reference.
+eval/** linguist-documentation
