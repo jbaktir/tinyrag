@@ -54,14 +54,21 @@ func OpenBytesForTest(data []byte) (*View, error) {
 }
 
 func newView(data []byte, size int64) (*View, error) {
-	if len(data) < HeaderSize {
+	if len(data) < Version2HeaderSize {
 		return nil, errors.New("file shorter than header")
 	}
 	if string(data[0:8]) != Magic {
 		return nil, errors.New("bad magic")
 	}
+	version := getU32(data, offVersion)
+	if version != 2 && version != Version {
+		return nil, fmt.Errorf("unsupported version %d", version)
+	}
+	if version == Version && len(data) < HeaderSize {
+		return nil, errors.New("file shorter than header")
+	}
 	h := Header{
-		Version:        getU32(data, offVersion),
+		Version:        version,
 		Flags:          getU32(data, offFlags),
 		NodeCount:      getU32(data, offNodeCount),
 		EdgeCount:      getU32(data, offEdgeCount),
@@ -82,8 +89,13 @@ func newView(data []byte, size int64) (*View, error) {
 		ChunkTokensOff: getU64(data, offChunkTokOff),
 		NodeEdgesOff:   getU64(data, offNodeEdgeOf),
 	}
-	if h.Version != Version {
-		return nil, fmt.Errorf("unsupported version %d", h.Version)
+	if version == Version {
+		h.EmbOff = getU64(data, offEmbOff)
+		h.EmbScaleOff = getU64(data, offEmbScaleOff)
+		h.EmbDim = uint32(getU64(data, offEmbDim))
+		if h.Flags&FlagDense == 0 && h.EmbDim != 0 {
+			return nil, errors.New("dense section without dense flag")
+		}
 	}
 	if err := validateLayout(&h, uint64(len(data))); err != nil {
 		return nil, err
@@ -126,6 +138,15 @@ func validateLayout(h *Header, size uint64) error {
 	if err := check("nodeEdges", h.NodeEdgesOff, uint64(h.EdgeCount)*2*4); err != nil {
 		return err
 	}
+	if h.EmbDim > 0 {
+		vecLen := uint64(h.ChunkCount) * uint64(h.EmbDim)
+		if err := check("embeddings", h.EmbOff, vecLen); err != nil {
+			return err
+		}
+		if err := check("embeddingScales", h.EmbScaleOff, uint64(h.ChunkCount)*4); err != nil {
+			return err
+		}
+	}
 	// Remaining flat sections are bounded by the next known offset or the
 	// file size, so check that they do not point past the file.
 	for name, off := range map[string]uint64{
@@ -164,6 +185,14 @@ func (v *View) Header() Header {
 
 // ExternalGraph reports whether the index graph came from a graph file.
 func (v *View) ExternalGraph() bool { return v.header.Flags&FlagExternalGraph != 0 }
+
+// HasEmbeddings reports whether the index holds dense chunk vectors.
+func (v *View) HasEmbeddings() bool {
+	return v.header.Flags&FlagDense != 0 && v.header.EmbDim > 0
+}
+
+// EmbedDim returns the dense vector dimension, or 0 when absent.
+func (v *View) EmbedDim() int { return int(v.header.EmbDim) }
 
 // Size returns the mapped file size in bytes.
 func (v *View) Size() int {
@@ -208,6 +237,7 @@ type FileHeaderInfo struct {
 	BlobOff      uint64
 	BlobLen      uint64
 	TotalBytes   uint64
+	EmbDim       uint32
 }
 
 // Info returns parsed header information.
@@ -217,6 +247,7 @@ func (v *View) Info() FileHeaderInfo {
 		NodeCount: v.header.NodeCount, EdgeCount: v.header.EdgeCount, ChunkCount: v.header.ChunkCount,
 		AliasCount: v.header.AliasCount, TermCount: v.header.TermCount, PostingCount: v.header.PostingCount,
 		BlobOff: v.header.BlobOff, BlobLen: v.header.BlobLen, TotalBytes: v.fileLen,
+		EmbDim: v.header.EmbDim,
 	}
 }
 
@@ -392,6 +423,50 @@ func (v *View) ChunkIndex(i uint32) uint32 {
 // ChunkTokens returns the BM25 token count of chunk i.
 func (v *View) ChunkTokens(i uint32) uint32 {
 	return getU32(v.data, int(v.header.ChunkTokensOff)+int(i)*4)
+}
+
+// chunkEmbeddingScale returns the scale of chunk i's quantized vector.
+func (v *View) chunkEmbeddingScale(i uint32) float32 {
+	off := int(v.header.EmbScaleOff) + int(i)*4
+	return math.Float32frombits(getU32(v.data, off))
+}
+
+// ChunkDot returns the dot product of query with chunk i's dense vector.
+func (v *View) ChunkDot(query []float32, i uint32) float32 {
+	dim := int(v.header.EmbDim)
+	if dim == 0 || len(query) != dim {
+		return 0
+	}
+	base := int(v.header.EmbOff) + int(i)*dim
+	scale := v.chunkEmbeddingScale(i)
+	var s0, s1, s2, s3 float32
+	d := 0
+	for ; d+4 <= dim; d += 4 {
+		s0 += query[d] * float32(int8(v.data[base+d]))
+		s1 += query[d+1] * float32(int8(v.data[base+d+1]))
+		s2 += query[d+2] * float32(int8(v.data[base+d+2]))
+		s3 += query[d+3] * float32(int8(v.data[base+d+3]))
+	}
+	acc := s0 + s1 + s2 + s3
+	for ; d < dim; d++ {
+		acc += query[d] * float32(int8(v.data[base+d]))
+	}
+	return acc * scale
+}
+
+// ChunkVector returns a copy of chunk i's reconstructed dense vector.
+func (v *View) ChunkVector(i uint32) []float32 {
+	dim := int(v.header.EmbDim)
+	if dim == 0 {
+		return nil
+	}
+	base := int(v.header.EmbOff) + int(i)*dim
+	scale := v.chunkEmbeddingScale(i)
+	out := make([]float32, dim)
+	for d := 0; d < dim; d++ {
+		out[d] = float32(int8(v.data[base+d])) * scale
+	}
+	return out
 }
 
 // ChunkIndexByID finds a chunk by id with binary search (chunks sorted by id).

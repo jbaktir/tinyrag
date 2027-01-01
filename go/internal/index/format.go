@@ -32,14 +32,21 @@ import (
 const Magic = "TINYRAG2"
 
 // Version is the binary format version.
-const Version = 2
+const Version = 3
 
 // HeaderSize is the fixed header size in bytes.
-const HeaderSize = 136
+const HeaderSize = 176
+
+// Version2HeaderSize is the old v2 header size, still accepted on read.
+const Version2HeaderSize = 136
 
 // Header flag bits. FlagExternalGraph marks an index whose nodes and edges
 // came from a portable graph file instead of the fallback text extractor.
-const FlagExternalGraph uint32 = 1 << 0
+// FlagDense marks an index with chunk embeddings in the dense section.
+const (
+	FlagExternalGraph uint32 = 1 << 0
+	FlagDense         uint32 = 1 << 1
+)
 
 const (
 	nodeRecSize  = 64
@@ -73,6 +80,9 @@ const (
 	offPostingsOff = 112
 	offChunkTokOff = 120
 	offNodeEdgeOf  = 128
+	offEmbOff      = 136
+	offEmbScaleOff = 144
+	offEmbDim      = 152
 )
 
 // Header is the fixed header of an index file.
@@ -97,6 +107,9 @@ type Header struct {
 	PostingsOff    uint64
 	ChunkTokensOff uint64
 	NodeEdgesOff   uint64
+	EmbOff         uint64
+	EmbScaleOff    uint64
+	EmbDim         uint32
 }
 
 type stringRef struct {
@@ -151,10 +164,27 @@ type edgeBuild struct {
 	chunkCount uint32
 }
 
-// BuildBytes turns a graph store into the binary index.
+// BuildBytes turns a graph store into the binary index without embeddings.
 func BuildBytes(store *graph.Store) ([]byte, error) {
+	return BuildBytesWithVectors(store, nil)
+}
+
+// BuildBytesWithVectors turns a graph store into the binary index. When vectors
+// is non-nil, every chunk must have an L2-normalized vector of the same length;
+// the index stores per-chunk int8 vectors with one float32 scale per chunk.
+func BuildBytesWithVectors(store *graph.Store, vectors map[string][]float32) ([]byte, error) {
 	if store == nil {
 		return nil, fmt.Errorf("nil store")
+	}
+	var embDim int
+	if len(vectors) > 0 {
+		for _, v := range vectors {
+			embDim = len(v)
+			break
+		}
+		if embDim <= 0 || embDim > 65535 {
+			return nil, fmt.Errorf("bad embedding dimension %d", embDim)
+		}
 	}
 
 	chunks := store.AllChunks()
@@ -367,14 +397,56 @@ func BuildBytes(store *graph.Store) ([]byte, error) {
 		postingCount += count
 	}
 
+	// Dense chunk vectors: normalized int8 rows plus one float32 scale each.
+	embBytes := []byte{}
+	scaleBytes := []byte{}
+	if embDim > 0 {
+		for _, chunk := range chunks {
+			vec, ok := vectors[chunk.ID]
+			if !ok || len(vec) != embDim {
+				return nil, fmt.Errorf("chunk %s has no %d-dimensional embedding", chunk.ID, embDim)
+			}
+			maxAbs := float32(0)
+			for _, value := range vec {
+				if value < 0 {
+					value = -value
+				}
+				if value > maxAbs {
+					maxAbs = value
+				}
+			}
+			scale := maxAbs / 127.0
+			if scale == 0 {
+				scale = 1.0
+			}
+			for _, value := range vec {
+				q := int(math.Round(float64(value / scale)))
+				if q > 127 {
+					q = 127
+				}
+				if q < -127 {
+					q = -127
+				}
+				embBytes = append(embBytes, byte(int8(q)))
+			}
+			var scaleBuf [4]byte
+			binary.LittleEndian.PutUint32(scaleBuf[:], math.Float32bits(scale))
+			scaleBytes = append(scaleBytes, scaleBuf[:]...)
+		}
+	}
+
 	flags := uint32(0)
 	if store.ExternalGraph {
 		flags = FlagExternalGraph
+	}
+	if embDim > 0 {
+		flags |= FlagDense
 	}
 	header := Header{
 		Version: Version, Flags: flags,
 		NodeCount: uint32(len(nodes)), EdgeCount: uint32(len(edges)), ChunkCount: uint32(len(chunks)),
 		AliasCount: uint32(len(aliasRefs)), TermCount: uint32(len(terms)), PostingCount: postingCount,
+		EmbDim: uint32(embDim),
 	}
 	offset := uint64(HeaderSize)
 	header.BlobOff, header.BlobLen = offset, uint64(len(blob.data))
@@ -399,6 +471,10 @@ func BuildBytes(store *graph.Store) ([]byte, error) {
 	offset += uint64(len(chunkTokenBytes))
 	header.NodeEdgesOff = offset
 	offset += uint64(len(nodeEdgeBytes))
+	header.EmbOff = offset
+	offset += uint64(len(embBytes))
+	header.EmbScaleOff = offset
+	offset += uint64(len(scaleBytes))
 
 	out := make([]byte, offset)
 	copy(out[offMagic:offMagic+8], Magic)
@@ -422,6 +498,9 @@ func BuildBytes(store *graph.Store) ([]byte, error) {
 	putU64(out, offPostingsOff, header.PostingsOff)
 	putU64(out, offChunkTokOff, header.ChunkTokensOff)
 	putU64(out, offNodeEdgeOf, header.NodeEdgesOff)
+	putU64(out, offEmbOff, header.EmbOff)
+	putU64(out, offEmbScaleOff, header.EmbScaleOff)
+	putU64(out, offEmbDim, uint64(header.EmbDim))
 
 	copy(out[header.BlobOff:], blob.data)
 	copy(out[header.NodesOff:], nodeRecs)
@@ -434,6 +513,8 @@ func BuildBytes(store *graph.Store) ([]byte, error) {
 	copy(out[header.PostingsOff:], postingBytes)
 	copy(out[header.ChunkTokensOff:], chunkTokenBytes)
 	copy(out[header.NodeEdgesOff:], nodeEdgeBytes)
+	copy(out[header.EmbOff:], embBytes)
+	copy(out[header.EmbScaleOff:], scaleBytes)
 	return out, nil
 }
 
@@ -480,7 +561,12 @@ func lower(s string) string {
 
 // BuildIndex builds and writes the binary index for store at path.
 func BuildIndex(store *graph.Store, path string) (Header, int, error) {
-	raw, err := BuildBytes(store)
+	return BuildIndexWithVectors(store, path, nil)
+}
+
+// BuildIndexWithVectors builds and writes the binary index with chunk vectors.
+func BuildIndexWithVectors(store *graph.Store, path string, vectors map[string][]float32) (Header, int, error) {
+	raw, err := BuildBytesWithVectors(store, vectors)
 	if err != nil {
 		return Header{}, 0, err
 	}
