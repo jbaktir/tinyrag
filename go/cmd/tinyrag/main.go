@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/jbaktir/tinyrag/internal/answer"
 	"github.com/jbaktir/tinyrag/internal/community"
 	"github.com/jbaktir/tinyrag/internal/config"
+	"github.com/jbaktir/tinyrag/internal/embed"
 	"github.com/jbaktir/tinyrag/internal/eval"
 	"github.com/jbaktir/tinyrag/internal/export"
 	"github.com/jbaktir/tinyrag/internal/folderqa"
@@ -224,11 +226,92 @@ func listOrNone(items []string) string {
 	return strings.Join(items, ", ")
 }
 
+// resolveEmbedModelPath picks the embedding model path: flag, env, config.
+func resolveEmbedModelPath(flagValue string, cfg config.Config) string {
+	if value := strings.TrimSpace(flagValue); value != "" {
+		return value
+	}
+	if value := strings.TrimSpace(os.Getenv("TINYRAG_EMBED_MODEL")); value != "" {
+		return value
+	}
+	return strings.TrimSpace(cfg.EmbedModel)
+}
+
+func resolveRetrievalMode(flagValue string, cfg config.Config) string {
+	if value := strings.ToLower(strings.TrimSpace(flagValue)); value != "" {
+		return value
+	}
+	if value := strings.ToLower(strings.TrimSpace(cfg.Retrieval)); value != "" {
+		return value
+	}
+	return "bm25"
+}
+
+func resolveHybridWeight(flagValue float64, cfg config.Config) float64 {
+	if flagValue > 0 {
+		return flagValue
+	}
+	if cfg.HybridWeight > 0 {
+		return cfg.HybridWeight
+	}
+	return retrieve.DefaultHybridWeight
+}
+
+func loadEmbedModelOrFail(path string) *embed.Model {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	model, err := embed.Load(path)
+	if err != nil {
+		fail("cannot load embedding model %s: %v", path, err)
+	}
+	return model
+}
+
+// chunkVectors embeds every store chunk with the Go model in parallel.
+func chunkVectors(model *embed.Model, store *graph.Store) map[string][]float32 {
+	chunks := store.AllChunks()
+	texts := make([]string, len(chunks))
+	for i, chunk := range chunks {
+		texts[i] = chunk.Text
+	}
+	vectors := model.EmbedBatch(texts, runtime.NumCPU())
+	out := make(map[string][]float32, len(chunks))
+	for i, chunk := range chunks {
+		out[chunk.ID] = vectors[i]
+	}
+	return out
+}
+
+// buildVectorInput loads chunk vectors from a vectors file or the Go model.
+func buildVectorInput(embedModelPath, embedVectorsPath string, store *graph.Store) map[string][]float32 {
+	modelPath := strings.TrimSpace(embedModelPath)
+	vectorsPath := strings.TrimSpace(embedVectorsPath)
+	if modelPath != "" && vectorsPath != "" {
+		fail("give --embed-model or --embed-vectors, not both")
+	}
+	if vectorsPath != "" {
+		vectors, _, err := embed.LoadVectorsFile(vectorsPath)
+		if err != nil {
+			fail("cannot load vectors %s: %v", vectorsPath, err)
+		}
+		return vectors
+	}
+	if modelPath != "" {
+		model := loadEmbedModelOrFail(modelPath)
+		defer model.Close()
+		return chunkVectors(model, store)
+	}
+	return nil
+}
+
 func cmdBuild(args []string) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	storePath := fs.String("store", defaultStore, "store JSON path")
 	graphPath := fs.String("graph", "", "portable graph.jsonl file (replaces extracted nodes and edges)")
 	indexPath := fs.String("index", defaultIndex, "binary index output path")
+	embedModel := fs.String("embed-model", "", "embedding model file for offline chunk vectors")
+	embedVectors := fs.String("embed-vectors", "", "precomputed chunk vectors file (TINYVEC1)")
 	seed := fs.Int64("seed", -1, "Louvain seed (default: store seed)")
 	resolution := fs.Float64("resolution", 1.0, "Louvain resolution")
 	exportFormat := fs.String("export", "none", "none, cypher or all")
@@ -261,7 +344,8 @@ func cmdBuild(args []string) {
 			fail("%v", err)
 		}
 	}
-	header, size, err := index.BuildIndex(input, *indexPath)
+	vectors := buildVectorInput(*embedModel, *embedVectors, input)
+	header, size, err := index.BuildIndexWithVectors(input, *indexPath, vectors)
 	if err != nil {
 		fail("cannot build index: %v", err)
 	}
@@ -303,6 +387,8 @@ func cmdIndex(args []string) {
 	storePath := fs.String("store", defaultStore, "store JSON path")
 	graphPath := fs.String("graph", "", "portable graph.jsonl file (replaces extracted nodes and edges)")
 	outPath := fs.String("out", defaultIndex, "binary index output path")
+	embedModel := fs.String("embed-model", "", "embedding model file for offline chunk vectors")
+	embedVectors := fs.String("embed-vectors", "", "precomputed chunk vectors file (TINYVEC1)")
 	common := addCommon(fs)
 	parseArgs(fs, args)
 	store, err := graph.LoadForIndex(*storePath)
@@ -317,7 +403,8 @@ func cmdIndex(args []string) {
 			fail("%v", err)
 		}
 	}
-	header, size, err := index.BuildIndex(store, *outPath)
+	vectors := buildVectorInput(*embedModel, *embedVectors, store)
+	header, size, err := index.BuildIndexWithVectors(store, *outPath, vectors)
 	if err != nil {
 		fail("cannot build index: %v", err)
 	}
@@ -424,6 +511,9 @@ func cmdAsk(args []string) {
 	fs := flag.NewFlagSet("ask", flag.ExitOnError)
 	configPath := fs.String("config", "", "config JSON path (default: TINYRAG_CONFIG or tinyrag.json)")
 	indexPath := fs.String("index", "", "binary index path (default: config index, data/graph.idx)")
+	embedModel := fs.String("embed-model", "", "embedding model file for dense or hybrid retrieval")
+	retrievalFlag := fs.String("retrieval", "", "bm25, dense or hybrid (default: config retrieval)")
+	hybridWeight := fs.Float64("hybrid-weight", 0, "BM25 weight in hybrid fusion (default: config hybrid_weight, 0.5)")
 	noGraph := fs.Bool("no-graph", false, "lexical-only baseline (no graph traversal)")
 	noExpand := fs.Bool("no-expand", false, "turn off the 1-hop related chunk pull (for comparison)")
 	kChunks := fs.Int("k-chunks", 0, "lexical search hits (default: config k_chunks, 4)")
@@ -470,8 +560,20 @@ func cmdAsk(args []string) {
 	}
 	view := openIndexOrFail(index)
 	defer view.Close()
+	retrievalMode := resolveRetrievalMode(*retrievalFlag, cfg)
+	modelPath := resolveEmbedModelPath(*embedModel, cfg)
+	model := loadEmbedModelOrFail(modelPath)
+	if model != nil {
+		defer model.Close()
+	}
+	if retrievalMode != "bm25" && (model == nil || !view.HasEmbeddings()) {
+		fail("retrieval %s needs --embed-model and an index built with embeddings", retrievalMode)
+	}
 	opts := answer.DefaultOptions()
-	opts.Retrieve = retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: !*noGraph, NoExpand: *noExpand}
+	opts.Retrieve = retrieve.Options{
+		KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: !*noGraph, NoExpand: *noExpand,
+		QueryEmbedder: model, RetrievalMode: retrievalMode, HybridWeight: resolveHybridWeight(*hybridWeight, cfg),
+	}
 	opts.MaxTokens = tokens
 	result, err := answer.Question(view, question, mode, client, opts)
 	if err != nil {
@@ -499,6 +601,9 @@ func cmdEval(args []string) {
 	storePath := fs.String("store", "", "retrieval eval: JSON store to index")
 	noGraph := fs.Bool("no-graph", false, "retrieval eval: lexical-only baseline")
 	noExpand := fs.Bool("no-expand", false, "turn off the 1-hop related chunk pull (for comparison)")
+	embedModel := fs.String("embed-model", "", "embedding model file for dense or hybrid retrieval")
+	retrievalFlag := fs.String("retrieval", "", "bm25, dense or hybrid (default: config retrieval)")
+	hybridWeight := fs.Float64("hybrid-weight", 0, "BM25 weight in hybrid fusion (default: config hybrid_weight, 0.5)")
 	common := addCommon(fs)
 	parseArgs(fs, args)
 	if _, err := os.Stat(*goldPath); err != nil {
@@ -509,7 +614,7 @@ func cmdEval(args []string) {
 		if *docsDir != "" && *storePath != "" {
 			fail("give --docs or --store, not both")
 		}
-		cmdRetrievalEval(*docsDir, *storePath, *goldPath, *outPath, !*noGraph, *noExpand, *kChunks, *maxChunks, *hops, cfg, common.jsonOut)
+		cmdRetrievalEval(*docsDir, *storePath, *goldPath, *outPath, !*noGraph, *noExpand, *kChunks, *maxChunks, *hops, cfg, common.jsonOut, *embedModel, *retrievalFlag, *hybridWeight)
 		return
 	}
 	index := *indexPath
@@ -545,7 +650,19 @@ func cmdEval(args []string) {
 	}
 	view := openIndexOrFail(index)
 	defer view.Close()
-	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: true, NoExpand: *noExpand}
+	retrievalMode := resolveRetrievalMode(*retrievalFlag, cfg)
+	modelPath := resolveEmbedModelPath(*embedModel, cfg)
+	model := loadEmbedModelOrFail(modelPath)
+	if model != nil {
+		defer model.Close()
+	}
+	if retrievalMode != "bm25" && (model == nil || !view.HasEmbeddings()) {
+		fail("retrieval %s needs --embed-model and an index built with embeddings", retrievalMode)
+	}
+	opts := retrieve.Options{
+		KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: true, NoExpand: *noExpand,
+		QueryEmbedder: model, RetrievalMode: retrievalMode, HybridWeight: resolveHybridWeight(*hybridWeight, cfg),
+	}
 	report, err := eval.RunComparison(view, *goldPath, mode, client, opts, tokens)
 	if err != nil {
 		fail("error: %v", err)
@@ -613,6 +730,9 @@ func cmdQA(args []string) {
 	maxChunks := fs.Int("chunks", 0, "max evidence chunks (default: config max_chunks, 4)")
 	hops := fs.Int("hops", -1, "max graph traversal hops (default: config hops, 2)")
 	maxTokens := fs.Int("max-tokens", 0, "max tokens for an LLM answer (default: config max_tokens, 120)")
+	embedModel := fs.String("embed-model", "", "embedding model file for dense or hybrid retrieval")
+	retrievalFlag := fs.String("retrieval", "", "bm25, dense or hybrid (default: config retrieval)")
+	hybridWeight := fs.Float64("hybrid-weight", 0, "BM25 weight in hybrid fusion (default: config hybrid_weight, 0.5)")
 	common := addCommon(fs)
 	parseArgs(fs, args)
 	if strings.TrimSpace(*docsDir) == "" || strings.TrimSpace(*question) == "" {
@@ -646,9 +766,18 @@ func cmdQA(args []string) {
 	if !common.jsonOut {
 		fmt.Fprintf(os.Stderr, "mode: %s (%s)\n", mode, note)
 	}
+	retrievalMode := resolveRetrievalMode(*retrievalFlag, cfg)
+	model := loadEmbedModelOrFail(resolveEmbedModelPath(*embedModel, cfg))
+	if model != nil {
+		defer model.Close()
+	}
+	if retrievalMode != "bm25" && model == nil {
+		fail("retrieval %s needs --embed-model", retrievalMode)
+	}
 	result, err := folderqa.Run(folderqa.Options{
 		DocsDir: *docsDir, Question: *question, Mode: mode, Client: client, UseGraph: !*noGraph, NoExpand: *noExpand,
 		KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, MaxTokens: tokens,
+		EmbedModel: model, RetrievalMode: retrievalMode, HybridWeight: resolveHybridWeight(*hybridWeight, cfg),
 	})
 	if err != nil {
 		fail("error: %v", err)
@@ -659,7 +788,13 @@ func cmdQA(args []string) {
 // cmdRetrievalEval scores chunk retrieval (recall@1, recall@3, recall@5, MRR)
 // against a gold JSONL and a folder or store. JSON goes to stdout; the small
 // table goes to stderr unless --json is set.
-func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph, noExpand bool, kFlag, chunksFlag, hopsFlag int, cfg config.Config, jsonOut bool) {
+func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph, noExpand bool, kFlag, chunksFlag, hopsFlag int, cfg config.Config, jsonOut bool, embedModelFlag, retrievalFlag string, hybridWeightFlag float64) {
+	retrievalMode := resolveRetrievalMode(retrievalFlag, cfg)
+	hybridWeight := resolveHybridWeight(hybridWeightFlag, cfg)
+	model := loadEmbedModelOrFail(resolveEmbedModelPath(embedModelFlag, cfg))
+	if model != nil {
+		defer model.Close()
+	}
 	k := kFlag
 	if k <= 0 {
 		k = cfg.KChunks
@@ -691,7 +826,11 @@ func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph, no
 		if len(store.Documents) == 0 {
 			fail("no documents found in %s", docsDir)
 		}
-		if _, _, err := index.BuildIndex(store, indexPath); err != nil {
+		var vectors map[string][]float32
+		if model != nil {
+			vectors = chunkVectors(model, store)
+		}
+		if _, _, err := index.BuildIndexWithVectors(store, indexPath, vectors); err != nil {
 			fail("cannot build index: %v", err)
 		}
 		source = "docs:" + docsDir
@@ -703,7 +842,11 @@ func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph, no
 		if len(store.Documents) == 0 {
 			fail("store is empty: %s", storePath)
 		}
-		if _, _, err := index.BuildIndex(store, indexPath); err != nil {
+		var vectors map[string][]float32
+		if model != nil {
+			vectors = chunkVectors(model, store)
+		}
+		if _, _, err := index.BuildIndexWithVectors(store, indexPath, vectors); err != nil {
 			fail("cannot build index: %v", err)
 		}
 		source = "store:" + storePath
@@ -713,11 +856,17 @@ func cmdRetrievalEval(docsDir, storePath, goldPath, outPath string, useGraph, no
 		fail("cannot open index: %v", err)
 	}
 	defer view.Close()
+	if retrievalMode != "bm25" && (model == nil || !view.HasEmbeddings()) {
+		fail("retrieval %s needs --embed-model and an index built with embeddings", retrievalMode)
+	}
 	items, err := eval.LoadRetrievalGold(goldPath)
 	if err != nil {
 		fail("gold: %v", err)
 	}
-	opts := retrieve.Options{KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: useGraph, NoExpand: noExpand}
+	opts := retrieve.Options{
+		KChunks: k, Hops: h, MaxChunks: chunks, MaxPaths: cfg.MaxPaths, UseGraph: useGraph, NoExpand: noExpand,
+		QueryEmbedder: model, RetrievalMode: retrievalMode, HybridWeight: hybridWeight,
+	}
 	report := eval.RunRetrieval(view, items, opts)
 	report.Gold = goldPath
 	report.Source = source

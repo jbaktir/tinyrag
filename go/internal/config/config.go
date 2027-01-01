@@ -11,13 +11,16 @@ import (
 
 // Config holds the tunable settings. The README has the defaults table.
 type Config struct {
-	Index     string `json:"index"`
-	Mode      string `json:"mode"`
-	KChunks   int    `json:"k_chunks"`
-	Hops      int    `json:"hops"`
-	MaxChunks int    `json:"max_chunks"`
-	MaxPaths  int    `json:"max_paths"`
-	MaxTokens int    `json:"max_tokens"`
+	Index        string  `json:"index"`
+	Mode         string  `json:"mode"`
+	KChunks      int     `json:"k_chunks"`
+	Hops         int     `json:"hops"`
+	MaxChunks    int     `json:"max_chunks"`
+	MaxPaths     int     `json:"max_paths"`
+	MaxTokens    int     `json:"max_tokens"`
+	EmbedModel   string  `json:"embed_model"`
+	Retrieval    string  `json:"retrieval"`
+	HybridWeight float64 `json:"hybrid_weight"`
 }
 
 // Defaults returns the default config.
@@ -25,6 +28,7 @@ func Defaults() Config {
 	return Config{
 		Index: "data/graph.idx", Mode: "offline",
 		KChunks: 4, Hops: 2, MaxChunks: 4, MaxPaths: 8, MaxTokens: 120,
+		EmbedModel: "", Retrieval: "bm25", HybridWeight: 0.5,
 	}
 }
 
@@ -55,13 +59,16 @@ func Load(path string) (Config, []string) {
 		return cfg, []string{fmt.Sprintf("config %s: %v; using defaults", path, err)}
 	}
 	var file struct {
-		Index     *string `json:"index"`
-		Mode      *string `json:"mode"`
-		KChunks   *int    `json:"k_chunks"`
-		Hops      *int    `json:"hops"`
-		MaxChunks *int    `json:"max_chunks"`
-		MaxPaths  *int    `json:"max_paths"`
-		MaxTokens *int    `json:"max_tokens"`
+		Index        *string  `json:"index"`
+		Mode         *string  `json:"mode"`
+		KChunks      *int     `json:"k_chunks"`
+		Hops         *int     `json:"hops"`
+		MaxChunks    *int     `json:"max_chunks"`
+		MaxPaths     *int     `json:"max_paths"`
+		MaxTokens    *int     `json:"max_tokens"`
+		EmbedModel   *string  `json:"embed_model"`
+		Retrieval    *string  `json:"retrieval"`
+		HybridWeight *float64 `json:"hybrid_weight"`
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return cfg, []string{fmt.Sprintf("config %s: %v; using defaults", path, err)}
@@ -97,5 +104,24 @@ func Load(path string) (Config, []string) {
 	applyInt("max_chunks", file.MaxChunks, 1, &cfg.MaxChunks)
 	applyInt("max_paths", file.MaxPaths, 1, &cfg.MaxPaths)
 	applyInt("max_tokens", file.MaxTokens, 1, &cfg.MaxTokens)
+	if file.EmbedModel != nil {
+		cfg.EmbedModel = strings.TrimSpace(*file.EmbedModel)
+	}
+	if file.Retrieval != nil {
+		mode := strings.ToLower(strings.TrimSpace(*file.Retrieval))
+		switch mode {
+		case "bm25", "dense", "hybrid":
+			cfg.Retrieval = mode
+		default:
+			warnings = append(warnings, fmt.Sprintf("config %s: retrieval=%q is invalid; using %q", path, *file.Retrieval, cfg.Retrieval))
+		}
+	}
+	if file.HybridWeight != nil {
+		if *file.HybridWeight <= 0 || *file.HybridWeight > 1 {
+			warnings = append(warnings, fmt.Sprintf("config %s: hybrid_weight=%v is invalid; using %v", path, *file.HybridWeight, cfg.HybridWeight))
+		} else {
+			cfg.HybridWeight = *file.HybridWeight
+		}
+	}
 	return cfg, warnings
 }

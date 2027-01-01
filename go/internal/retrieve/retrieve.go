@@ -36,6 +36,13 @@ type Options struct {
 	NoExpand bool
 	// Scorer replaces the default BM25 scorer when set.
 	Scorer Scorer
+	// QueryEmbedder enables dense or hybrid retrieval when the index has
+	// chunk embeddings. Scorer, when set, wins over this seam.
+	QueryEmbedder QueryEmbedder
+	// RetrievalMode is bm25 (default), dense or hybrid.
+	RetrievalMode string
+	// HybridWeight is the BM25 weight in fused scoring (default 0.5).
+	HybridWeight float64
 }
 
 // DefaultOptions matches the v0.1 budget for both graph and no-graph modes.
@@ -106,10 +113,7 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 		QualificationSeeking: qualify.IsQualificationSeeking(query),
 	}
 	queryTerms := index.QueryTerms(query)
-	scorer := opts.Scorer
-	if scorer == nil {
-		scorer = BM25Scorer{}
-	}
+	scorer := scorerForQuery(view, query, queryTerms, opts)
 	hits := scorer.Score(view, queryTerms, opts.KChunks)
 	rawScores := map[string]float64{}
 	maxRaw := 0.0
@@ -363,7 +367,13 @@ func Retrieve(view *index.View, query string, opts Options) Result {
 			}
 		}
 	}
-	if view.ExternalGraph() {
+	mode := normalizeRetrievalMode(opts.RetrievalMode)
+	if opts.QueryEmbedder == nil || !view.HasEmbeddings() {
+		mode = "bm25"
+	}
+	if view.ExternalGraph() || mode != "bm25" {
+		// Lexical/fused hits keep their order; pulled and graph-path chunks
+		// never outrank them.
 		result.Evidence = orderedEvidence(evidence, lexicalOrder, pulledOrder, graphOrder, opts.MaxChunks, result.QualificationSeeking)
 	} else {
 		result.Evidence = rankEvidence(evidence, opts.MaxChunks)

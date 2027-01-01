@@ -7,7 +7,7 @@ import (
 )
 
 func TestDefaults(t *testing.T) {
-	want := Config{Index: "data/graph.idx", Mode: "offline", KChunks: 4, Hops: 2, MaxChunks: 4, MaxPaths: 8, MaxTokens: 120}
+	want := Config{Index: "data/graph.idx", Mode: "offline", KChunks: 4, Hops: 2, MaxChunks: 4, MaxPaths: 8, MaxTokens: 120, EmbedModel: "", Retrieval: "bm25", HybridWeight: 0.5}
 	if got := Defaults(); got != want {
 		t.Fatalf("defaults = %+v, want %+v", got, want)
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jbaktir/tinyrag/internal/config"
+	"github.com/jbaktir/tinyrag/internal/embed"
 	"github.com/jbaktir/tinyrag/internal/httpapi"
 	"github.com/jbaktir/tinyrag/internal/index"
 	"github.com/jbaktir/tinyrag/internal/lambda"
@@ -44,11 +45,33 @@ func main() {
 	}
 	defer view.Close()
 
+	embedModelPath := fileCfg.EmbedModel
+	if value := os.Getenv("TINYRAG_EMBED_MODEL"); value != "" {
+		embedModelPath = value
+	}
+	var model *embed.Model
+	if embedModelPath != "" {
+		model, err = embed.Load(embedModelPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tinyrag: cannot load embedding model %s: %v\n", embedModelPath, err)
+			os.Exit(1)
+		}
+		defer model.Close()
+	}
+	retrievalMode := fileCfg.Retrieval
+	if value := os.Getenv("TINYRAG_RETRIEVAL"); value != "" {
+		retrievalMode = value
+	}
+	if retrievalMode != "bm25" && (model == nil || !view.HasEmbeddings()) {
+		fmt.Fprintf(os.Stderr, "tinyrag: retrieval %s needs an embedding model and an index with embeddings\n", retrievalMode)
+		os.Exit(1)
+	}
 	cfg := httpapi.DefaultConfig()
 	cfg.Mode = fileCfg.Mode
 	cfg.Retrieve = retrieve.Options{
 		KChunks: fileCfg.KChunks, Hops: fileCfg.Hops, MaxChunks: fileCfg.MaxChunks,
 		MaxPaths: fileCfg.MaxPaths, UseGraph: true,
+		QueryEmbedder: model, RetrievalMode: retrievalMode, HybridWeight: fileCfg.HybridWeight,
 	}
 	cfg.MaxTokens = fileCfg.MaxTokens
 

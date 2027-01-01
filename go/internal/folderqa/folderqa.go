@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/jbaktir/tinyrag/internal/answer"
+	"github.com/jbaktir/tinyrag/internal/embed"
 	"github.com/jbaktir/tinyrag/internal/graph"
 	"github.com/jbaktir/tinyrag/internal/index"
 	"github.com/jbaktir/tinyrag/internal/llm"
@@ -31,6 +33,10 @@ type Options struct {
 	MaxChunks int
 	MaxPaths  int
 	MaxTokens int
+	// EmbedModel enables dense/hybrid retrieval; it also embeds chunks offline.
+	EmbedModel    *embed.Model
+	RetrievalMode string
+	HybridWeight  float64
 }
 
 // Run indexes the folder of .txt/.md/.markdown files and answers the question.
@@ -58,7 +64,20 @@ func Run(opts Options) (answer.Result, error) {
 		return answer.Result{}, err
 	}
 	indexPath := filepath.Join(temp, "graph.idx")
-	if _, _, err := index.BuildIndex(store, indexPath); err != nil {
+	var vectors map[string][]float32
+	if opts.EmbedModel != nil {
+		chunks := store.AllChunks()
+		texts := make([]string, len(chunks))
+		for i, chunk := range chunks {
+			texts[i] = chunk.Text
+		}
+		embedded := opts.EmbedModel.EmbedBatch(texts, runtime.NumCPU())
+		vectors = make(map[string][]float32, len(chunks))
+		for i, chunk := range chunks {
+			vectors[chunk.ID] = embedded[i]
+		}
+	}
+	if _, _, err := index.BuildIndexWithVectors(store, indexPath, vectors); err != nil {
 		return answer.Result{}, err
 	}
 	view, err := index.Open(indexPath)
@@ -70,6 +89,11 @@ func Run(opts Options) (answer.Result, error) {
 	retrieval := retrieve.DefaultOptions()
 	retrieval.UseGraph = opts.UseGraph
 	retrieval.NoExpand = opts.NoExpand
+	retrieval.RetrievalMode = opts.RetrievalMode
+	retrieval.HybridWeight = opts.HybridWeight
+	if opts.EmbedModel != nil {
+		retrieval.QueryEmbedder = opts.EmbedModel
+	}
 	if opts.KChunks > 0 {
 		retrieval.KChunks = opts.KChunks
 	}
