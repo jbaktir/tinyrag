@@ -220,7 +220,7 @@ Measured 2026-12-31 on the Linux box: AMD Ryzen 9 3900X (24 threads), 62 GiB RAM
 | Artifact | Build | Size |
 |---|---|---|
 | Lambda `bootstrap` (arm64) | `CGO_ENABLED=0 GOOS=linux GOARCH=arm64`, `-trimpath -ldflags "-s -w"` | **7,012,512 B (6.69 MiB)** |
-| Lambda zip (`dist/function.zip`) | zip of arm64 `bootstrap` + fixture `data/graph.idx` | **2,885,160 B (2.75 MiB)** |
+| Lambda zip (`dist/function.zip`) | zip of arm64 `bootstrap` + fixture `data/graph.idx` | **2,896,536 B (2.76 MiB)** |
 | Local server binary (linux amd64) | same flags | 7,594,144 B (7.24 MiB) |
 | CLI binary (linux amd64) | same flags | 7,520,416 B (7.17 MiB) |
 | Cloud Run image | multi-stage build, distroless static nonroot | 17.1 MB |
@@ -316,7 +316,7 @@ gcloud run deploy tinyrag --image gcr.io/$PROJECT_ID/tinyrag \
   --memory 256Mi --cpu 1 --min-instances 0 --max-instances 1 --port 8080
 ```
 
-**No cloud deploy was run yet.** This box has no AWS or GCP CLI or credentials. The handler is proven under the standalone RIE, and the Cloud Run image is built and run locally with Docker (17.1 MB, health and ask OK), but real Lambda and Cloud Run deploys and real cloud cold starts are unverified. Both targets use free-tier settings only.
+**Real AWS Lambda ran on 2026-12-31** (us-east-1, `provided.al2023`, arm64, 256 MB, always-free tier, $0): cold init 55 ms plus 2.7 ms run, warm p50 1.6 ms over 30 sequential invokes, max memory 20 to 23 MB as Lambda reports it. The zip was 2.76 MiB (2,896,536 B). Cloud Run is not deployed yet; its image is built and run locally with Docker (17.1 MB, health and ask OK). Both targets use free-tier settings only.
 
 ## Run it locally with RIE
 
@@ -348,7 +348,7 @@ curl -s -X POST http://127.0.0.1:9000/2015-03-31/functions/function/invocations 
   -d '{"question":"Who maintains Orbit?"}'
 ```
 
-Repeated runs here measured peak RSS between 11.0 and 12.6 MB (VmHWM/VmRSS sampled from `/proc/<pid>/status` for the `bootstrap` process under RIE), well under the 256 MB gate. **Only the amd64 build ran under RIE.** The arm64 `bootstrap` was cross-compiled only; this box has no arm64 emulator, so arm64 was not executed. See [docs/LIMITS.md](docs/LIMITS.md).
+Repeated runs here measured peak RSS between 11.0 and 12.6 MB (VmHWM/VmRSS sampled from `/proc/<pid>/status` for the `bootstrap` process under RIE), well under the 256 MB gate. **The RIE run here used the amd64 build.** The arm64 `bootstrap` ran on real AWS Lambda on 2026-12-31 (us-east-1, `provided.al2023`, arm64, 256 MB, always-free tier, $0): cold init 55 ms plus 2.7 ms run, warm p50 1.6 ms over 30 sequential invokes, max memory 20 to 23 MB. See [docs/LIMITS.md](docs/LIMITS.md).
 
 ## Optional local LLM
 
@@ -421,13 +421,13 @@ The full honest list is in [docs/LIMITS.md](docs/LIMITS.md). The short version:
 - **No embeddings in v0.2.0.** BM25 is lexical; `retrieve.Scorer` is the seam.
 - **Offline memory.** On the 10k-chunk corpus, `build` dropped from 223.0 MiB to 65.5 MiB and `ingest` from 193.0 MiB to 45.8 MiB. Both still keep the folded graph or chunks in memory; see `docs/LIMITS.md`.
 - **Path cap.** At most `max_paths * 32` = 256 candidate graph paths per question.
-- **No real cloud deploy yet.** Lambda and Cloud Run are tested locally only (RIE and Docker).
-- **amd64 RIE only.** The arm64 binary is cross-compiled only; it did not run here.
+- **No Cloud Run deploy yet.** Lambda ran on real AWS (2026-12-31, always-free tier, $0); Cloud Run is tested locally only (Docker).
+- **RIE here is amd64 only.** The arm64 binary ran on real AWS Lambda, not under RIE on this box.
 - **LLM path untested against a real model.** It is stub-tested, sends `VLLM_API_KEY` as a bearer key, and fails loudly on HTTP 401; other endpoint errors still fall back to offline.
 
 ## What comes next
 
-1. Real free-tier Lambda (arm64, 256 MB) and Cloud Run deploys, with cloud cold-start and memory numbers.
+1. Real free-tier Cloud Run deploy with cloud cold-start and memory numbers (the free-tier Lambda arm64 256 MB deploy ran on 2026-12-31).
 2. Embedding backend behind `retrieve.Scorer`, a reranker, and a typed path score.
 3. A larger gold set (60+ questions, 30+ docs) with a held-out half, run by the other eval chat through `tinyrag qa`.
 4. Run the Go LLM path against the local model and publish token counts and latency.
