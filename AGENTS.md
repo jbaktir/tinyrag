@@ -10,3 +10,11 @@
 - Docs are `README.md`, `docs/LIMITS.md`, and this file.
 - Run `bash scripts/gate.sh` before every commit. Add changes under `## [Unreleased]` in `CHANGELOG.md`; never edit a released section.
 - Do not create or edit `eval/pdf-domains/`; another chat owns it.
+
+## Going-forward rules (public repos)
+
+- Small commits over time; one concern per commit.
+- Avoid same-day multi-repo bursts when possible.
+- Every public number needs a reproducible command in the repo.
+- No personal data in public repos; run the gate check before commit.
+- README first screen has what it is, a quickstart, and the honest limits link.
